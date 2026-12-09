@@ -1,3 +1,4 @@
+using v2rayN.LocalApi;
 using v2rayN.Manager;
 using v2rayN.Views;
 
@@ -58,6 +59,33 @@ public partial class App
         var mainWindow = (MainWindow)viewFor;
         mainWindow.Show();
         MainWindow = mainWindow;
+
+        LocalApiHost.Start(new LocalApiOptions
+        {
+            RunOnUiThread = RunLocalApiOnUi
+        });
+    }
+
+    /// <summary>
+    /// Runs async work on the WPF UI thread and propagates result/exception via TCS
+    /// (spec §5 UI-thread policy; used by Local API refresh callbacks).
+    /// </summary>
+    private static Task RunLocalApiOnUi(Func<Task> action)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Current.Dispatcher.InvokeAsync(async () =>
+        {
+            try
+            {
+                await action();
+                tcs.SetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.SetException(ex);
+            }
+        });
+        return tcs.Task;
     }
 
     private void App_DispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -82,6 +110,7 @@ public partial class App
     protected override void OnExit(ExitEventArgs e)
     {
         Logging.SaveLog("OnExit");
+        LocalApiHost.Stop();
         base.OnExit(e);
         Process.GetCurrentProcess().Kill();
     }

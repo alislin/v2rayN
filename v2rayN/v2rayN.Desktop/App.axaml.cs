@@ -1,5 +1,6 @@
 using v2rayN.Desktop.Common;
 using v2rayN.Desktop.Views;
+using v2rayN.LocalApi;
 
 namespace v2rayN.Desktop;
 
@@ -32,13 +33,51 @@ public partial class App : Application
             mainWindow.ViewModel = mainWindowViewModel;
             desktop.MainWindow = mainWindow;
 
+            // Stop the embedded Local API on any shutdown path (menu exit / window close).
+            desktop.ShutdownRequested += OnDesktopShutdownRequested;
+
             if (OperatingSystem.IsMacOS())
             {
                 Current?.TryGetFeature<IActivatableLifetime>()?.Activated += OnMacOSActivated;
             }
         }
 
+        if (!Design.IsDesignMode)
+        {
+            LocalApiHost.Start(new LocalApiOptions
+            {
+                RunOnUiThread = RunLocalApiOnUi
+            });
+        }
+
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private void OnDesktopShutdownRequested(object? sender, ShutdownRequestedEventArgs e)
+    {
+        LocalApiHost.Stop();
+    }
+
+    /// <summary>
+    /// Runs async work on the Avalonia UI thread and propagates result/exception via TCS
+    /// (spec §5 UI-thread policy; used by Local API refresh callbacks).
+    /// </summary>
+    private static Task RunLocalApiOnUi(Func<Task> action)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            try
+            {
+                await action();
+                tcs.SetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.SetException(ex);
+            }
+        });
+        return tcs.Task;
     }
 
     #region MacOS Activation

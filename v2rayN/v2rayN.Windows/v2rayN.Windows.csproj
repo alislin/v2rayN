@@ -34,6 +34,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\ServiceLib\ServiceLib.csproj" />
+		<ProjectReference Include="..\v2rayN.LocalApi\v2rayN.LocalApi.csproj" />
 	</ItemGroup>
 
 </Project>

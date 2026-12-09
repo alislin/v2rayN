@@ -37,6 +37,7 @@
 		<AvaloniaResource Include="Assets\**" />
 		<ProjectReference Include="..\GlobalHotKeys\src\GlobalHotKeys\GlobalHotKeys.csproj" />
 		<ProjectReference Include="..\ServiceLib\ServiceLib.csproj" />
+		<ProjectReference Include="..\v2rayN.LocalApi\v2rayN.LocalApi.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>

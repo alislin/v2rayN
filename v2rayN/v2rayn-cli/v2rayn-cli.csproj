@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<AssemblyName>v2rayn-cli</AssemblyName>
+		<RootNamespace>v2rayn.cli</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\v2rayN.CliProtocol\v2rayN.CliProtocol.csproj" />
+	</ItemGroup>
+
+</Project>
