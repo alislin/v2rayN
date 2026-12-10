@@ -261,3 +261,11 @@ $env:DOTNET_MULTILEVEL_LOOKUP="0"
 开发版 GUI 的数据目录 = 其 exe 所在目录的 guiConfigs，与现役 6.55 安装（C:\bin\v2rayN）
 天然隔离；正式替换现役安装前必须备份 guiConfigs（8.x 会升级 SQLite schema，
 6.55 可能无法回读）。
+
+## 12. CLI fork 能力扩展（v2 批次，见 cli-fork-spec.md）
+
+v2 批次新增 7 个命令（probe.list / probe.add / probe.remove / probe.test /
+auto.show / auto.set / auto.run）与错误码 2003 `auto_run_in_progress`，
+围绕连通性探测与「订阅更新 → 自动切换可用节点」编排。
+契约细节、fork 配置文件（guiConfigs/cliauto.json）、AutoRunGate 并发语义、
+架构边界与迭代验收规则统一维护在 **docs/cli-fork-spec.md**，本文不再重复。

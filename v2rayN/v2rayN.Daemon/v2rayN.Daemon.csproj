@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<RootNamespace>v2rayN.Daemon</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\ServiceLib\ServiceLib.csproj" />
+		<ProjectReference Include="..\v2rayN.LocalApi\v2rayN.LocalApi.csproj" />
+		<ProjectReference Include="..\v2rayN.CliProtocol\v2rayN.CliProtocol.csproj" />
+	</ItemGroup>
+
+</Project>

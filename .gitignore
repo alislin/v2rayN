@@ -402,3 +402,7 @@ FodyWeavers.xsd
 # JetBrains Rider
 .idea/
 *.sln.iml
+
+# v2rayN CLI fork: local build artifacts
+.v2rayn-windows-build/
+dist/

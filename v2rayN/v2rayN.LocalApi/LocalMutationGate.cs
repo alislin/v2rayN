@@ -12,4 +12,7 @@ public sealed class LocalMutationGate
 
     /// <summary>sub.update only. Single slot; busy → 2002 immediately (Wait(0)).</summary>
     public SemaphoreSlim SubUpdateGate { get; } = new(1, 1);
+
+    /// <summary>auto.run only. Single slot; busy → 2003 immediately (Wait(0)). (cli-fork-spec §6)</summary>
+    public SemaphoreSlim AutoRunGate { get; } = new(1, 1);
 }

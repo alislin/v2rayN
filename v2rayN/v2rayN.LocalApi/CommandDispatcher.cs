@@ -8,11 +8,13 @@ public sealed class CommandDispatcher
 {
     private readonly LocalApiOptions _options;
     private readonly WriteHandlers _write;
+    private readonly AutoSwitchHandlers _auto;
 
     public CommandDispatcher(LocalApiOptions options, LocalMutationGate gate)
     {
         _options = options;
         _write = new WriteHandlers(options, gate);
+        _auto = new AutoSwitchHandlers(options, gate, _write);
     }
 
     public async Task<CliResponse> DispatchAsync(CliRequest request)
@@ -20,7 +22,7 @@ public sealed class CommandDispatcher
         return request.Cmd switch
         {
             CliCommands.Ping => await Task.Run(Ping),
-            CliCommands.Status => await ExecuteAsync(StatusAsync),
+            CliCommands.Status => await ExecuteAsync(() => StatusAsync(_options.HostKind)),
             CliCommands.SubList => await ExecuteAsync(SubListAsync),
             CliCommands.NodeList => await ExecuteAsync(() => NodeListAsync(request.Params)),
             CliCommands.RouteList => await ExecuteAsync(RouteListAsync),
@@ -28,6 +30,21 @@ public sealed class CommandDispatcher
             CliCommands.NodeSelect => await ExecuteAsync(() => _write.NodeSelectAsync(request.Params)),
             CliCommands.RouteSet => await ExecuteAsync(() => _write.RouteSetAsync(request.Params)),
             CliCommands.SysProxySet => await ExecuteAsync(() => _write.SysProxySetAsync(request.Params)),
+
+            // R5 probe (cli-fork-spec §4): fork-config reads/writes plus proxy URL probe.
+            CliCommands.ProbeList => await ExecuteAsync(ProbeHandlers.ProbeListAsync),
+            CliCommands.ProbeAdd => await ExecuteAsync(() => ProbeHandlers.ProbeAddAsync(request.Params)),
+            CliCommands.ProbeRemove => await ExecuteAsync(() => ProbeHandlers.ProbeRemoveAsync(request.Params)),
+            CliCommands.ProbeTest => await ExecuteAsync(() => ProbeHandlers.ProbeTestAsync(request.Params)),
+
+            // R6 auto switch: policy show/set + single-slot orchestrated run (2003 when busy).
+            CliCommands.AutoShow => await ExecuteAsync(AutoSwitchHandlers.AutoShowAsync),
+            CliCommands.AutoSet => await ExecuteAsync(() => AutoSwitchHandlers.AutoSetAsync(request.Params)),
+            CliCommands.AutoRun => await ExecuteAsync(() => _auto.AutoRunAsync(request.Params)),
+
+            // R7 daemon (cli-fork-spec §11): graceful daemon shutdown; GUI hosts → 5000/not_supported.
+            CliCommands.DaemonStop => await ExecuteAsync(() => DaemonHandlers.DaemonStopAsync(_options)),
+
             _ => CliResponse.Fail(CliErrors.UnknownCommand, CliMsgs.UnknownCommand)
         };
     }
@@ -65,7 +82,7 @@ public sealed class CommandDispatcher
         return CliResponse.Success(data);
     }
 
-    private static async Task<CliResponse> StatusAsync()
+    private static async Task<CliResponse> StatusAsync(string host)
     {
         var config = ConfigState.Instance.Current;
 
@@ -89,6 +106,7 @@ public sealed class CommandDispatcher
 
         var data = CliProtocolJson.SerializeToElement(new
         {
+            host,
             sys_proxy = SysProxyTokens.TokenForTypeValue((int)config.SystemProxyItem.SysProxyType),
             active_node = node is null
                 ? null

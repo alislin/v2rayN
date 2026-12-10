@@ -19,6 +19,14 @@ public static class Program
     private const int DefaultConnectTimeoutMs = 2000;
     private const int DefaultTimeoutSeconds = 20;
     private const int SubUpdateTimeoutSeconds = 150;
+    private const int ProbeTestTimeoutSeconds = 30;
+    private const int AutoRunTimeoutSeconds = 330;
+
+    // daemon lifecycle (cli-fork-spec §11)
+    private const string BootTaskName = "v2rayN-Daemon-Boot";
+    private const string HandoffTaskName = "v2rayN-Daemon-Handoff";
+    private const int DefaultWakeTimeoutSeconds = 60;
+    private const int HandoffStopTimeoutSeconds = 15;
 
     public static async Task<int> Main(string[] args)
     {
@@ -45,6 +53,8 @@ public static class Program
         string? configPath = null;
         var json = false;
         int? timeoutSeconds = null;
+        string? wakeTarget = null;
+        int? wakeTimeoutSeconds = null;
         var positional = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -70,16 +80,43 @@ public static class Program
                     }
                     timeoutSeconds = t;
                     break;
+                case "--wake":
+                    wakeTarget = "gui";
+                    break;
+                case "--wake-daemon":
+                    wakeTarget = "daemon";
+                    break;
+                case "--wake-timeout":
+                    if (i + 1 >= args.Length || !int.TryParse(args[++i], out var wt) || wt <= 0)
+                    {
+                        Console.Error.WriteLine("error: --wake-timeout requires a positive integer (seconds)");
+                        return ExitCodes.Usage;
+                    }
+                    wakeTimeoutSeconds = wt;
+                    break;
                 default:
                     positional.Add(args[i]);
                     break;
             }
         }
 
+        if (args.Contains("--wake") && args.Contains("--wake-daemon"))
+        {
+            Console.Error.WriteLine("error: --wake and --wake-daemon are mutually exclusive");
+            return ExitCodes.Usage;
+        }
+
         if (positional.Count == 0)
         {
             PrintHelp();
             return ExitCodes.Usage;
+        }
+
+        // daemon enable/disable/status/handoff are local lifecycle commands: they never
+        // round-trip through the Local API (cli-fork-spec §11).
+        if (positional[0] == "daemon")
+        {
+            return await RunDaemonAsync(positional, json);
         }
 
         // Parse command → (cmd, params, timeoutSeconds default).
@@ -95,20 +132,31 @@ public static class Program
 
         // Discovery (spec §2): explicit → exe dir → cwd → %LOCALAPPDATA%; dead pid counts as not running.
         var discoveryFile = LocalApiDiscovery.FindDiscoveryFile(configPath);
-        if (discoveryFile is null)
+        var info = discoveryFile is null ? null : LocalApiDiscovery.TryLoad(discoveryFile);
+        if (info is not null && !LocalApiDiscovery.IsPidAlive(info.Pid))
         {
-            Console.Error.WriteLine("v2rayN GUI is not running (discovery file not found)");
-            return ExitCodes.GuiNotRunning;
+            Console.Error.WriteLine($"v2rayN GUI is not running (pid {info.Pid} is dead)");
+            info = null;
         }
-        var info = LocalApiDiscovery.TryLoad(discoveryFile);
-        if (info is null)
+        else if (info is null)
         {
-            Console.Error.WriteLine("v2rayN GUI is not running (discovery file unreadable: " + discoveryFile + ")");
-            return ExitCodes.GuiNotRunning;
+            Console.Error.WriteLine(discoveryFile is null
+                ? "v2rayN GUI is not running (discovery file not found)"
+                : "v2rayN GUI is not running (discovery file unreadable: " + discoveryFile + ")");
         }
-        if (!LocalApiDiscovery.IsPidAlive(info.Pid))
+
+        // --wake / --wake-daemon (cli-fork-spec §11): no live host → launch one and wait
+        // for readiness (discovery file back + TCP ping). No matching exe → exit 3.
+        if (info is null && wakeTarget is not null)
         {
-            Console.Error.WriteLine("v2rayN GUI is not running (pid " + info.Pid + " is dead)");
+            info = await WakeHostAsync(wakeTarget, wakeTimeoutSeconds ?? DefaultWakeTimeoutSeconds, configPath);
+            if (info is null)
+            {
+                return ExitCodes.GuiNotRunning;
+            }
+        }
+        else if (info is null)
+        {
             return ExitCodes.GuiNotRunning;
         }
 
@@ -143,7 +191,26 @@ public static class Program
         {
             PrintHuman(cmd, response);
         }
-        return MapExitCode(response.Code);
+
+        var exitCode = MapExitCode(response.Code);
+        if (exitCode == ExitCodes.Ok)
+        {
+            // Business-level failure inside an ok protocol response (cli-fork-spec §4.4):
+            // probe.test unreachable / auto.run could not land on a working node → exit 1.
+            if (cmd == CliCommands.ProbeTest && response.Data is { } pd
+                && pd.TryGetProperty("ok", out var pok) && pok.ValueKind == JsonValueKind.False)
+            {
+                return ExitCodes.Error;
+            }
+            if (cmd == CliCommands.AutoRun && response.Data is { } ad
+                && !(ad.TryGetProperty("switched", out var switched) && switched.GetBoolean())
+                && ad.TryGetProperty("current_probe", out var cp)
+                && cp.TryGetProperty("ok", out var cpok) && cpok.ValueKind == JsonValueKind.False)
+            {
+                return ExitCodes.Error;
+            }
+        }
+        return exitCode;
     }
 
     /// <summary>
@@ -183,6 +250,385 @@ public static class Program
         return JsonSerializer.Deserialize<CliResponse>(body, CliProtocolJson.Options);
     }
 
+    /// <summary>SendRequestAsync with every failure collapsed to null (TCP ping / best-effort probes).</summary>
+    private static async Task<CliResponse?> TrySendAsync(LocalApiDiscoveryInfo info, string cmd, int timeoutSeconds)
+    {
+        try
+        {
+            return await SendRequestAsync(info, cmd, null, timeoutSeconds);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ---- daemon lifecycle (cli-fork-spec §11): local commands, no API round-trip ----
+
+    private static Task<int> RunDaemonAsync(List<string> tokens, bool json)
+    {
+        var noun = tokens.Count > 1 ? tokens[1] : null;
+        switch (noun)
+        {
+            case "enable":
+                return Task.FromResult(DaemonEnable());
+            case "disable":
+                return Task.FromResult(DaemonDisable());
+            case "status":
+                return DaemonStatusAsync(json);
+            case "handoff":
+                return DaemonHandoffAsync();
+            default:
+                Console.Error.WriteLine("error: daemon requires one of: enable | disable | status | handoff");
+                return Task.FromResult(ExitCodes.Usage);
+        }
+    }
+
+    /// <summary>Register the boot (SYSTEM ONSTART) and handoff (ONLOGON) scheduled tasks. Admin required.</summary>
+    private static int DaemonEnable()
+    {
+        if (!IsAdministrator())
+        {
+            Console.Error.WriteLine("error: daemon enable requires an elevated (administrator) prompt");
+            return ExitCodes.Error;
+        }
+
+        var cliDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        var daemonExe = Path.Combine(cliDir, "v2rayN.Daemon.exe");
+        if (!File.Exists(daemonExe))
+        {
+            Console.Error.WriteLine("error: v2rayN.Daemon.exe not found next to v2rayn-cli.exe (" + daemonExe + ")");
+            return ExitCodes.Error;
+        }
+
+        var cliExe = Environment.ProcessPath ?? Path.Combine(cliDir, "v2rayn-cli.exe");
+        var user = $"{Environment.UserDomainName}\\{Environment.UserName}";
+
+        var boot = RunProcessCapture("schtasks",
+            "/Create", "/F", "/RU", "SYSTEM", "/SC", "ONSTART",
+            "/TN", BootTaskName, "/TR", $"\"{daemonExe}\" --auto-run");
+        Console.WriteLine($"{BootTaskName}: {(boot.ExitCode == 0 ? "registered" : "FAILED")}");
+        if (boot.ExitCode != 0)
+        {
+            Console.WriteLine("  " + FirstLine(boot.Output));
+        }
+
+        var handoff = RunProcessCapture("schtasks",
+            "/Create", "/F", "/SC", "ONLOGON", "/RU", user,
+            "/TN", HandoffTaskName, "/TR", $"\"{cliExe}\" daemon handoff");
+        Console.WriteLine($"{HandoffTaskName}: {(handoff.ExitCode == 0 ? "registered" : "FAILED")}");
+        if (handoff.ExitCode != 0)
+        {
+            Console.WriteLine("  " + FirstLine(handoff.Output));
+        }
+
+        if (boot.ExitCode != 0 || handoff.ExitCode != 0)
+        {
+            return ExitCodes.Error;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("hint: turn off the GUI's own auto-start; after logon the handoff task brings the GUI back.");
+        return ExitCodes.Ok;
+    }
+
+    /// <summary>Delete both scheduled tasks; a missing task is not a failure (idempotent).
+    /// M3: existence is decided by the /Query exit code — never by parsing localized output.</summary>
+    private static int DaemonDisable()
+    {
+        var ok = true;
+        foreach (var taskName in new[] { BootTaskName, HandoffTaskName })
+        {
+            if (RunProcessCapture("schtasks", "/Query", "/TN", taskName).ExitCode != 0)
+            {
+                Console.WriteLine($"{taskName}: not registered");
+                continue;
+            }
+
+            var deleted = RunProcessCapture("schtasks", "/Delete", "/F", "/TN", taskName).ExitCode == 0;
+            var gone = RunProcessCapture("schtasks", "/Query", "/TN", taskName).ExitCode != 0;
+            var success = deleted && gone;
+            ok &= success;
+            Console.WriteLine($"{taskName}: {(success ? "deleted" : "FAILED")}");
+            if (!success)
+            {
+                Console.WriteLine($"  delete exit ok: {deleted}, still queryable after delete: {gone}");
+            }
+        }
+        return ok ? ExitCodes.Ok : ExitCodes.Error;
+    }
+
+    /// <summary>Local status: scheduled tasks + discovery-file host + exe presence. Human readable or --json.</summary>
+    private static async Task<int> DaemonStatusAsync(bool json)
+    {
+        var cliDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        var daemonExe = Path.Combine(cliDir, "v2rayN.Daemon.exe");
+        var guiExe = Path.Combine(cliDir, "v2rayN.exe");
+
+        var bootTask = RunProcessCapture("schtasks", "/Query", "/TN", BootTaskName).ExitCode == 0;
+        var handoffTask = RunProcessCapture("schtasks", "/Query", "/TN", HandoffTaskName).ExitCode == 0;
+
+        var discoveryFile = LocalApiDiscovery.FindDiscoveryFile(null);
+        var info = discoveryFile is null ? null : LocalApiDiscovery.TryLoad(discoveryFile);
+        var hostRunning = info is not null && LocalApiDiscovery.IsPidAlive(info.Pid);
+
+        // status.host tells a GUI host from a daemon host (cli-fork-spec §11).
+        string? hostKind = null;
+        if (hostRunning)
+        {
+            var pong = await TrySendAsync(info!, CliCommands.Status, timeoutSeconds: 3);
+            hostKind = pong?.Data is { } d && d.TryGetProperty("host", out var h) ? h.GetString() : null;
+        }
+
+        if (json)
+        {
+            var payload = new
+            {
+                boot_task = bootTask,
+                handoff_task = handoffTask,
+                host_running = hostRunning,
+                host_kind = hostKind,
+                host_pid = hostRunning ? info!.Pid : 0,
+                api_port = hostRunning ? info!.Port : 0,
+                daemon_exe_present = File.Exists(daemonExe),
+                gui_exe_present = File.Exists(guiExe)
+            };
+            Console.WriteLine(JsonSerializer.Serialize(payload,
+                new JsonSerializerOptions(CliProtocolJson.Options) { WriteIndented = true }));
+            return ExitCodes.Ok;
+        }
+
+        Console.WriteLine($"boot task:    {(bootTask ? "registered" : "-")}");
+        Console.WriteLine($"handoff task: {(handoffTask ? "registered" : "-")}");
+        Console.WriteLine(hostRunning
+            ? $"host running: pid {info!.Pid}, api 127.0.0.1:{info.Port}{(hostKind is null ? "" : $" ({hostKind})")}"
+            : "host running: no");
+        Console.WriteLine($"daemon exe:   {(File.Exists(daemonExe) ? daemonExe : "missing")}");
+        Console.WriteLine($"gui exe:      {(File.Exists(guiExe) ? guiExe : "missing")}");
+        return ExitCodes.Ok;
+    }
+
+    /// <summary>
+    /// Handoff (闭环 2/3): stop a running daemon (daemon.stop, 15s timeout → taskkill /T /F
+    /// fallback, PID-reuse guarded), wait for the discovery file to disappear, then start the
+    /// GUI. All three start states (running / crashed / never started) end with the GUI
+    /// launch and exit 0. The GUI exe is validated FIRST (M2): a missing GUI must never
+    /// leave the machine with the daemon stopped and no host at all.
+    /// </summary>
+    private static async Task<int> DaemonHandoffAsync()
+    {
+        // M2: validate the GUI before touching the daemon — no "stopped daemon, no host" middle state.
+        var cliDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        var guiExe = Path.Combine(cliDir, "v2rayN.exe");
+        if (!File.Exists(guiExe))
+        {
+            Console.Error.WriteLine("error: v2rayN.exe not found next to v2rayn-cli.exe (" + guiExe + ")");
+            return ExitCodes.Error;
+        }
+
+        var discoveryFile = LocalApiDiscovery.FindDiscoveryFile(null);
+        var info = discoveryFile is null ? null : LocalApiDiscovery.TryLoad(discoveryFile);
+        // M1: a live PID only counts as the host when the process is a known v2rayN host
+        // (PID reuse guard) — otherwise the snapshot is stale.
+        var pidAlive = info is not null
+            && LocalApiDiscovery.IsPidAlive(info.Pid)
+            && DaemonProbes.IsKnownHostProcess(info.Pid);
+
+        if (pidAlive)
+        {
+            Console.WriteLine($"found running host: pid {info!.Pid}, api 127.0.0.1:{info.Port}");
+
+            // A live GUI means the handoff already happened: idempotent success.
+            var pong = await TrySendAsync(info, CliCommands.Status, timeoutSeconds: 3);
+            var hostKind = pong?.Data is { } d && d.TryGetProperty("host", out var h) ? h.GetString() : null;
+            if (hostKind == "gui")
+            {
+                Console.WriteLine("host is the GUI already - nothing to hand over");
+                return ExitCodes.Ok;
+            }
+
+            Console.WriteLine("sending daemon.stop …");
+            var stop = await TrySendAsync(info, CliCommands.DaemonStop, timeoutSeconds: HandoffStopTimeoutSeconds);
+            if (stop is { Ok: true })
+            {
+                Console.WriteLine("daemon accepted the stop request");
+            }
+            else
+            {
+                // M1: never kill a bare PID — the 15s window may have seen the daemon exit
+                // and the PID reused by an unrelated process. Verify identity first.
+                if (DaemonProbes.IsKnownHostProcess(info.Pid))
+                {
+                    Console.WriteLine($"daemon.stop failed ({stop?.Msg ?? "no response"}) - forcing taskkill /T /F /PID {info.Pid}");
+                    RunProcess("taskkill", "/T", "/F", "/PID", info.Pid.ToString());
+                }
+                else
+                {
+                    Console.WriteLine($"daemon.stop failed ({stop?.Msg ?? "no response"}) but pid {info.Pid} is no longer a v2rayN host - skipping taskkill");
+                }
+            }
+
+            // Simplified port-release wait: fixed 2s sleeps until the discovery file is gone (max 10s).
+            for (var waited = 0; waited < 10; waited += 2)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2));
+                if (LocalApiDiscovery.FindDiscoveryFile(null) is null)
+                {
+                    break;
+                }
+                Console.WriteLine("  waiting for the daemon to release the discovery file …");
+            }
+            if (LocalApiDiscovery.FindDiscoveryFile(null) is not null)
+            {
+                Console.WriteLine("warning: discovery file still present; continuing anyway");
+            }
+        }
+        else
+        {
+            Console.WriteLine("no running daemon found - skipping the stop step");
+        }
+
+        try
+        {
+            using var gui = Process.Start(new ProcessStartInfo(guiExe)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = cliDir
+            });
+            Console.WriteLine($"GUI launched: {guiExe}" + (gui is null ? "" : $" (pid {gui.Id})"));
+            return ExitCodes.Ok;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("error: failed to launch the GUI: " + ex.Message);
+            return ExitCodes.Error;
+        }
+    }
+
+    /// <summary>
+    /// --wake / --wake-daemon: launch the matching exe next to the CLI and wait until the
+    /// discovery file reappears and a TCP ping succeeds (500ms poll, deadline = timeout).
+    /// Returns the live discovery info, or null on missing exe / timeout (→ exit 3).
+    /// </summary>
+    private static async Task<LocalApiDiscoveryInfo?> WakeHostAsync(string target, int timeoutSeconds, string? configPath)
+    {
+        var dir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        var exe = Path.Combine(dir, target == "daemon" ? "v2rayN.Daemon.exe" : "v2rayN.exe");
+        if (!File.Exists(exe))
+        {
+            Console.Error.WriteLine($"error: cannot wake: {Path.GetFileName(exe)} not found next to v2rayn-cli.exe ({exe})");
+            return null;
+        }
+
+        Console.WriteLine($"waking {Path.GetFileName(exe)} (ready-wait limit {timeoutSeconds}s) …");
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo(exe)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = dir
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("error: wake launch failed: " + ex.Message);
+            return null;
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500));
+            var file = LocalApiDiscovery.FindDiscoveryFile(configPath);
+            var candidate = file is null ? null : LocalApiDiscovery.TryLoad(file);
+            if (candidate is null
+                || !LocalApiDiscovery.IsPidAlive(candidate.Pid)
+                || !DaemonProbes.IsKnownHostProcess(candidate.Pid))
+            {
+                continue;
+            }
+
+            try
+            {
+                var pong = await SendRequestAsync(candidate, CliCommands.Ping, null, 2);
+                if (pong is { Ok: true })
+                {
+                    Console.WriteLine("host is ready");
+                    return candidate;
+                }
+            }
+            catch
+            {
+                // Not ready yet; keep polling until the deadline.
+            }
+        }
+
+        Console.Error.WriteLine($"wake timed out after {timeoutSeconds}s");
+        return null;
+    }
+
+    // ---- process helpers ----
+
+    private static (int ExitCode, string Output) RunProcessCapture(string fileName, params string[] arguments)
+    {
+        var psi = new ProcessStartInfo(fileName)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (var argument in arguments)
+        {
+            psi.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(psi)!;
+        var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        return (process.ExitCode, output.Trim());
+    }
+
+    private static void RunProcess(string fileName, params string[] arguments)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(fileName)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var argument in arguments)
+            {
+                psi.ArgumentList.Add(argument);
+            }
+            using var process = Process.Start(psi);
+            process?.WaitForExit(30_000);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("  " + ex.Message);
+        }
+    }
+
+    private static bool IsAdministrator()
+    {
+        // Windows-only API (schtasks /RUn): guard explicitly so CA1416 stays clean on the
+        // platform-agnostic target; non-Windows callers are simply never administrators.
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    private static string FirstLine(string text)
+    {
+        var line = text.Split('\n')[0].TrimEnd('\r');
+        return line.Length == 0 ? "(no output)" : line;
+    }
+
     private static (string Cmd, JsonElement? Params, int Timeout)? ParseCommand(List<string> tokens)
     {
         string? verb = null;
@@ -195,7 +641,7 @@ public static class Program
             return null;
         }
         verb = tokens[0];
-        if (verb is "sub" or "node" or "route" or "sysproxy")
+        if (verb is "sub" or "node" or "route" or "sysproxy" or "probe" or "auto")
         {
             if (tokens.Count < 2)
             {
@@ -221,9 +667,20 @@ public static class Program
         string? id = null;
         string? filter = null;
         string? sub = null;
-        var proxy = false;
+        var proxy = true;
+        var proxySpecified = false;
         string? target = null;
         string? proxyType = null;
+        string? remarks = null;
+        int? timeoutMs = null;
+        var setDefault = false;
+        string? url = null;
+        int? top = null;
+        var prefers = new List<string>();
+        string? preferRemove = null;
+        bool? updateSub = null;
+        var dryRun = false;
+        string? preferKeyword = null;
 
         for (var i = 0; i < rest.Count; i++)
         {
@@ -234,6 +691,11 @@ public static class Program
                     break;
                 case "--proxy":
                     proxy = true;
+                    proxySpecified = true;
+                    break;
+                case "--no-proxy":
+                    proxy = false;
+                    proxySpecified = true;
                     break;
                 case "--sub" when i + 1 < rest.Count:
                     sub = rest[++i];
@@ -241,14 +703,67 @@ public static class Program
                 case "--filter" when i + 1 < rest.Count:
                     filter = rest[++i];
                     break;
+                case "--remarks" when i + 1 < rest.Count:
+                    remarks = rest[++i];
+                    break;
+                case "--timeout-ms" when i + 1 < rest.Count && int.TryParse(rest[++i], out var tms) && tms > 0:
+                    timeoutMs = tms;
+                    break;
+                case "--set-default":
+                    setDefault = true;
+                    break;
+                case "--target" when i + 1 < rest.Count:
+                    target = rest[++i];
+                    break;
+                case "--url" when i + 1 < rest.Count:
+                    url = rest[++i];
+                    break;
+                case "--top" when i + 1 < rest.Count && int.TryParse(rest[++i], out var topVal) && topVal > 0:
+                    top = topVal;
+                    break;
+                case "--prefer" when i + 1 < rest.Count:
+                    prefers.Add(rest[++i]);
+                    break;
+                case "--prefer-remove" when i + 1 < rest.Count:
+                    preferRemove = rest[++i];
+                    break;
+                case "--update-sub":
+                    updateSub = true;
+                    break;
+                case "--no-update-sub":
+                    updateSub = false;
+                    break;
+                case "--dry-run":
+                    dryRun = true;
+                    break;
                 default:
                     if (target is null && verb is "node" or "route")
                     {
                         target = rest[i];
                     }
+                    else if (target is null && verb is "probe" && noun == "remove")
+                    {
+                        // probe remove accepts the target positionally too.
+                        target = rest[i];
+                    }
                     else if (proxyType is null && verb is "sysproxy")
                     {
                         proxyType = rest[i];
+                    }
+                    else if (url is null && verb is "probe" && noun == "add")
+                    {
+                        url = rest[i];
+                    }
+                    else if (verb == "auto" && noun == "prefer" && target is null && rest[i] is "add" or "remove")
+                    {
+                        // M5: `auto prefer add|remove <keyword>` — first positional token is the direction.
+                        target = rest[i];
+                    }
+                    else if (verb == "auto" && noun == "prefer" && target is "add" or "remove"
+                             && preferKeyword is null && rest[i] is not "add" and not "remove")
+                    {
+                        // …the second positional token is the keyword.
+                        preferKeyword = rest[i];
                     }
                     else
                     {
@@ -260,7 +775,127 @@ public static class Program
 
         switch (verb, noun)
         {
-            case ("sub", "list") when id is null && !proxy:
+            case ("probe", "list") when id is null && target is null && url is null:
+                return (CliCommands.ProbeList, null, DefaultTimeoutSeconds);
+            case ("probe", "add") when url is not null:
+            {
+                var parameters = new Dictionary<string, JsonElement>();
+                parameters["url"] = JsonSerializer.SerializeToElement(url, CliProtocolJson.Options);
+                if (remarks is not null)
+                {
+                    parameters["remarks"] = JsonSerializer.SerializeToElement(remarks, CliProtocolJson.Options);
+                }
+                if (timeoutMs is not null)
+                {
+                    parameters["timeout_ms"] = JsonSerializer.SerializeToElement(timeoutMs, CliProtocolJson.Options);
+                }
+                if (setDefault)
+                {
+                    parameters["set_default"] = JsonSerializer.SerializeToElement(true, CliProtocolJson.Options);
+                }
+                return (CliCommands.ProbeAdd, JsonSerializer.SerializeToElement(parameters, CliProtocolJson.Options), DefaultTimeoutSeconds);
+            }
+            case ("probe", "remove") when target is not null || id is not null:
+                return (CliCommands.ProbeRemove, Json("target", target ?? id!), DefaultTimeoutSeconds);
+            case ("probe", "test"):
+            {
+                var parameters = new Dictionary<string, JsonElement>();
+                if (url is not null)
+                {
+                    parameters["url"] = JsonSerializer.SerializeToElement(url, CliProtocolJson.Options);
+                }
+                if (target is not null)
+                {
+                    parameters["target_id"] = JsonSerializer.SerializeToElement(target, CliProtocolJson.Options);
+                }
+                if (timeoutMs is not null)
+                {
+                    parameters["timeout_ms"] = JsonSerializer.SerializeToElement(timeoutMs, CliProtocolJson.Options);
+                }
+                var element = parameters.Count == 0
+                    ? JsonSerializer.SerializeToElement(new { }, CliProtocolJson.Options)
+                    : JsonSerializer.SerializeToElement(parameters, CliProtocolJson.Options);
+                return (CliCommands.ProbeTest, element, ProbeTestTimeoutSeconds);
+            }
+            case ("auto", "show") when id is null && target is null && url is null && prefers.Count == 0 && !proxySpecified:
+                return (CliCommands.AutoShow, null, DefaultTimeoutSeconds);
+            case ("auto", "set"):
+            {
+                var parameters = new Dictionary<string, JsonElement>();
+                if (target is not null)
+                {
+                    parameters["default_target_id"] = JsonSerializer.SerializeToElement(target, CliProtocolJson.Options);
+                }
+                if (top is not null)
+                {
+                    parameters["top_count"] = JsonSerializer.SerializeToElement(top, CliProtocolJson.Options);
+                }
+                if (prefers.Count > 0)
+                {
+                    parameters["prefer_add"] = JsonSerializer.SerializeToElement(prefers[^1], CliProtocolJson.Options);
+                }
+                if (preferRemove is not null)
+                {
+                    parameters["prefer_remove"] = JsonSerializer.SerializeToElement(preferRemove, CliProtocolJson.Options);
+                }
+                if (updateSub.HasValue)
+                {
+                    parameters["update_sub_first"] = JsonSerializer.SerializeToElement(updateSub.Value, CliProtocolJson.Options);
+                }
+                if (proxySpecified)
+                {
+                    parameters["use_proxy_for_update"] = JsonSerializer.SerializeToElement(proxy, CliProtocolJson.Options);
+                }
+                var element = parameters.Count == 0
+                    ? JsonSerializer.SerializeToElement(new { }, CliProtocolJson.Options)
+                    : JsonSerializer.SerializeToElement(parameters, CliProtocolJson.Options);
+                return (CliCommands.AutoSet, element, DefaultTimeoutSeconds);
+            }
+            case ("auto", "run"):
+            {
+                var parameters = new Dictionary<string, JsonElement>();
+                if (sub is not null)
+                {
+                    parameters["sub_id"] = JsonSerializer.SerializeToElement(sub, CliProtocolJson.Options);
+                }
+                if (target is not null)
+                {
+                    parameters["target_id"] = JsonSerializer.SerializeToElement(target, CliProtocolJson.Options);
+                }
+                if (url is not null)
+                {
+                    parameters["url"] = JsonSerializer.SerializeToElement(url, CliProtocolJson.Options);
+                }
+                if (top is not null)
+                {
+                    parameters["top"] = JsonSerializer.SerializeToElement(top, CliProtocolJson.Options);
+                }
+                if (prefers.Count > 0)
+                {
+                    parameters["prefers"] = JsonSerializer.SerializeToElement(prefers, CliProtocolJson.Options);
+                }
+                if (updateSub.HasValue)
+                {
+                    parameters["update"] = JsonSerializer.SerializeToElement(updateSub.Value, CliProtocolJson.Options);
+                }
+                if (proxySpecified)
+                {
+                    parameters["use_proxy"] = JsonSerializer.SerializeToElement(proxy, CliProtocolJson.Options);
+                }
+                if (dryRun)
+                {
+                    parameters["dry_run"] = JsonSerializer.SerializeToElement(true, CliProtocolJson.Options);
+                }
+                var element = parameters.Count == 0
+                    ? JsonSerializer.SerializeToElement(new { }, CliProtocolJson.Options)
+                    : JsonSerializer.SerializeToElement(parameters, CliProtocolJson.Options);
+                return (CliCommands.AutoRun, element, AutoRunTimeoutSeconds);
+            }
+        }
+
+        switch (verb, noun)
+        {
+            case ("sub", "list") when id is null && !proxySpecified && target is null:
                 return (CliCommands.SubList, null, DefaultTimeoutSeconds);
             case ("sub", "update"):
             {
@@ -269,7 +904,7 @@ public static class Program
                 {
                     parameters["sub_id"] = JsonSerializer.SerializeToElement(id, CliProtocolJson.Options);
                 }
-                if (proxy)
+                if (proxySpecified && proxy)
                 {
                     parameters["use_proxy"] = JsonSerializer.SerializeToElement(true, CliProtocolJson.Options);
                 }
@@ -302,6 +937,26 @@ public static class Program
                 return (CliCommands.RouteSet, Json("target", target), DefaultTimeoutSeconds);
             case ("sysproxy", "set") when SysProxyTokens.TryGetTypeValue(proxyType, out _):
                 return (CliCommands.SysProxySet, Json("type", proxyType!), DefaultTimeoutSeconds);
+            case ("auto", "prefer") when target is "add" or "remove":
+            {
+                // M5: reachable sugar for `auto prefer add|remove <keyword>` →
+                // auto.set {prefer_add|prefer_remove}. The keyword is the positional token;
+                // --prefer / --prefer-remove remain as fallbacks.
+                var key = target == "add" ? "prefer_add" : "prefer_remove";
+                var value = preferKeyword
+                    ?? (target == "add"
+                        ? prefers.FirstOrDefault(f => f is not "add" and not "remove")
+                        : preferRemove);
+                if (string.IsNullOrWhiteSpace(value))
+                {
+                    return null;
+                }
+                var parameters = new Dictionary<string, JsonElement>
+                {
+                    [key] = JsonSerializer.SerializeToElement(value, CliProtocolJson.Options)
+                };
+                return (CliCommands.AutoSet, JsonSerializer.SerializeToElement(parameters, CliProtocolJson.Options), DefaultTimeoutSeconds);
+            }
             default:
                 return null;
         }
@@ -321,7 +976,7 @@ public static class Program
         return code switch
         {
             CliErrors.Ok => ExitCodes.Ok,
-            CliErrors.Busy => ExitCodes.Timeout,
+            CliErrors.Busy or CliErrors.AutoRunInProgress => ExitCodes.Timeout,
             CliErrors.TargetNotFound or CliErrors.TargetAmbiguous => ExitCodes.TargetProblem,
             CliErrors.MalformedRequest or CliErrors.UnknownCommand => ExitCodes.Usage,
             _ => ExitCodes.Error
@@ -405,10 +1060,184 @@ public static class Program
                 Console.WriteLine($"sysproxy: {type} ({(changed ? "changed" : "unchanged")})");
                 break;
             }
+            case CliCommands.ProbeList:
+                PrintProbeList(response.Data);
+                break;
+            case CliCommands.ProbeAdd:
+            {
+                var remarks = response.Data?.TryGetProperty("remarks", out var r) == true ? r.GetString() : "?";
+                var id = response.Data?.TryGetProperty("id", out var i) == true ? i.GetString() : "?";
+                var isDefault = response.Data?.TryGetProperty("is_default", out var defFlag) == true && defFlag.GetBoolean();
+                Console.WriteLine($"probe target: {remarks} ({id}){(isDefault ? " [default]" : "")}");
+                break;
+            }
+            case CliCommands.ProbeRemove:
+            {
+                var remarks = response.Data?.TryGetProperty("remarks", out var r) == true ? r.GetString() : "?";
+                Console.WriteLine($"probe target removed: {remarks}");
+                break;
+            }
+            case CliCommands.ProbeTest:
+                PrintProbeTest(response.Data);
+                break;
+            case CliCommands.AutoShow or CliCommands.AutoSet:
+                PrintAutoConfig(response.Data);
+                break;
+            case CliCommands.AutoRun:
+                PrintAutoRun(response.Data);
+                break;
             default:
                 PrintJson(response);
                 break;
         }
+    }
+
+    private static void PrintProbeList(JsonElement? data)
+    {
+        if (data is not { } d || !d.TryGetProperty("targets", out var targets) || targets.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+        var rows = new List<(string Default, string Remarks, string Id, string Url, int TimeoutMs)>();
+        foreach (var item in targets.EnumerateArray())
+        {
+            var isDefault = item.TryGetProperty("is_default", out var def) && def.GetBoolean() ? "*" : "";
+            var remarks = item.TryGetProperty("remarks", out var r) ? r.GetString() : "";
+            var id = item.TryGetProperty("id", out var i) ? i.GetString() : "";
+            var url = item.TryGetProperty("url", out var u) ? u.GetString() : "";
+            var timeoutMs = item.TryGetProperty("timeout_ms", out var t) && t.TryGetInt32(out var tv) ? tv : 0;
+            rows.Add((isDefault, remarks ?? "", id ?? "", url ?? "", timeoutMs));
+        }
+
+        var w1 = Math.Max("".Length, rows.Max(r => r.Default.Length));
+        var w2 = Math.Max("remarks".Length, rows.Max(r => r.Remarks.Length));
+        var w3 = Math.Max("id".Length, rows.Max(r => r.Id.Length));
+        Console.WriteLine($"{" ".PadRight(w1)} {("remarks").PadRight(w2)}  {("id").PadRight(w3)}  timeout_ms  url");
+        foreach (var row in rows)
+        {
+            Console.WriteLine($"{row.Default.PadRight(w1)} {row.Remarks.PadRight(w2)}  {row.Id.PadRight(w3)}  {row.TimeoutMs,10}  {row.Url}");
+        }
+        Console.WriteLine($"total: {rows.Count}");
+    }
+
+    private static void PrintProbeTest(JsonElement? data)
+    {
+        if (data is not { } d)
+        {
+            return;
+        }
+        var ok = d.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
+        var url = d.TryGetProperty("url", out var urlEl) ? urlEl.GetString() : "?";
+        var delay = d.TryGetProperty("delay_ms", out var delayEl) && delayEl.TryGetInt32(out var dv) ? dv : -1;
+        var status = d.TryGetProperty("http_status", out var statusEl) && statusEl.ValueKind == JsonValueKind.Number
+            ? statusEl.GetInt32().ToString()
+            : "-";
+        var error = d.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String ? errEl.GetString() : null;
+
+        Console.WriteLine(ok
+            ? $"probe ok: {url}  {delay}ms  http {status}"
+            : $"probe FAILED: {url}  {error ?? "unreachable"}");
+    }
+
+    private static void PrintAutoConfig(JsonElement? data)
+    {
+        if (data is not { } d)
+        {
+            return;
+        }
+        var defaultTarget = d.TryGetProperty("default_target_id", out var dt) ? dt.GetString() : null;
+        var topCount = d.TryGetProperty("top_count", out var tc) && tc.TryGetInt32(out var tcv) ? tcv : 0;
+        var updateFirst = d.TryGetProperty("update_sub_first", out var us) && us.GetBoolean();
+        var useProxy = d.TryGetProperty("use_proxy_for_update", out var up) && up.GetBoolean();
+
+        var prefers = "-";
+        if (d.TryGetProperty("prefer_filters", out var pf) && pf.ValueKind == JsonValueKind.Array)
+        {
+            var items = pf.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToList();
+            prefers = items.Count > 0 ? string.Join(", ", items) : "-";
+        }
+
+        Console.WriteLine($"default target: {defaultTarget ?? "-"}");
+        Console.WriteLine($"top count:      {topCount}");
+        Console.WriteLine($"prefer:         {prefers}");
+        Console.WriteLine($"update first:   {(updateFirst ? "yes" : "no")}");
+        Console.WriteLine($"update proxy:   {(useProxy ? "yes" : "no")}");
+    }
+
+    private static void PrintAutoRun(JsonElement? data)
+    {
+        if (data is not { } d)
+        {
+            return;
+        }
+
+        var switched = d.TryGetProperty("switched", out var sw) && sw.GetBoolean();
+        var from = "-";
+        if (d.TryGetProperty("from_node", out var fn) && fn.ValueKind == JsonValueKind.Object)
+        {
+            from = fn.TryGetProperty("remarks", out var fr) && fr.GetString() is { Length: > 0 } s ? s : from;
+        }
+
+        if (d.TryGetProperty("sub_update", out var su) && su.ValueKind == JsonValueKind.Object
+            && su.TryGetProperty("results", out var sur) && sur.ValueKind == JsonValueKind.Array)
+        {
+            Console.WriteLine("subscription update:");
+            foreach (var item in sur.EnumerateArray())
+            {
+                var ok = item.TryGetProperty("ok", out var o) && o.GetBoolean();
+                var remarks = item.TryGetProperty("remarks", out var r) ? r.GetString() : "";
+                var nodeCount = item.TryGetProperty("node_count", out var n) && n.TryGetInt32(out var nv) ? nv : 0;
+                Console.WriteLine($"  [{(ok ? "ok" : "FAIL")}] {remarks} nodes {nodeCount}");
+            }
+        }
+
+        if (d.TryGetProperty("current_probe", out var cp) && cp.ValueKind == JsonValueKind.Object)
+        {
+            var cpOk = cp.TryGetProperty("ok", out var co) && co.GetBoolean();
+            var cpUrl = cp.TryGetProperty("url", out var cu) ? cu.GetString() : "?";
+            var cpDelay = cp.TryGetProperty("delay_ms", out var cd) && cd.TryGetInt32(out var cdv) ? cdv : -1;
+            Console.WriteLine($"current node: {(cpOk ? $"reachable ({cpDelay}ms)" : "unreachable")}");
+            Console.WriteLine($"probe target: {cpUrl}");
+        }
+
+        if (d.TryGetProperty("realping", out var rp) && rp.ValueKind == JsonValueKind.Object)
+        {
+            var tested = rp.TryGetProperty("tested", out var te) && te.TryGetInt32(out var tev) ? tev : 0;
+            var reachable = rp.TryGetProperty("reachable", out var re) && re.TryGetInt32(out var rev) ? rev : 0;
+            Console.WriteLine($"realping:     {reachable}/{tested} reachable");
+        }
+
+        if (d.TryGetProperty("candidates", out var cands) && cands.ValueKind == JsonValueKind.Array && cands.GetArrayLength() > 0)
+        {
+            Console.WriteLine("candidates:");
+            foreach (var item in cands.EnumerateArray())
+            {
+                var prefer = item.TryGetProperty("prefer", out var p) && p.GetBoolean() ? "*" : "";
+                var remarks = item.TryGetProperty("remarks", out var r) ? r.GetString() : "";
+                var delay = item.TryGetProperty("delay_ms", out var dl) && dl.TryGetInt32(out var dv) ? dv : -1;
+                Console.WriteLine($"  {prefer} {remarks}  {delay}ms");
+            }
+        }
+
+        string? verifiedRemarks = null;
+        if (d.TryGetProperty("verified", out var vf) && vf.ValueKind == JsonValueKind.Object
+            && vf.TryGetProperty("remarks", out var vr))
+        {
+            verifiedRemarks = vr.GetString();
+            if (verifiedRemarks is { Length: > 0 })
+            {
+                Console.WriteLine($"verified:     {verifiedRemarks}");
+            }
+        }
+
+        if (d.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+        {
+            Console.WriteLine($"error:        {err.GetString()}");
+        }
+
+        Console.WriteLine(switched
+            ? $"switched:     {verifiedRemarks ?? "?"} (from {from})"
+            : $"switched:     no (still on {from})");
     }
 
     private static void PrintStatus(JsonElement? data)
@@ -561,18 +1390,40 @@ public static class Program
           v2rayn-cli route list
           v2rayn-cli route set <id|remarks>
           v2rayn-cli sysproxy set clear|auto|unchanged|pac
+          v2rayn-cli probe list
+          v2rayn-cli probe add <url> [--remarks <name>] [--timeout-ms <ms>] [--set-default]
+          v2rayn-cli probe remove <id|remarks>
+          v2rayn-cli probe test [--target <id|remarks>] [--url <url>] [--timeout-ms <ms>]
+          v2rayn-cli auto show
+          v2rayn-cli auto set [--target <id|remarks>] [--top <n>] [--prefer <keyword>]
+                              [--prefer-remove <keyword>] [--update-sub|--no-update-sub]
+                              [--proxy|--no-proxy]
+          v2rayn-cli auto run [--sub <subId>] [--target <id|remarks>] [--url <url>]
+                              [--top <n>] [--prefer <keyword>] [--update-sub|--no-update-sub]
+                              [--proxy|--no-proxy] [--dry-run]
+          v2rayn-cli auto prefer add|remove <keyword>
+          v2rayn-cli daemon enable      register boot + handoff scheduled tasks (admin)
+          v2rayn-cli daemon disable     remove the scheduled tasks (idempotent)
+          v2rayn-cli daemon status      scheduled tasks, running host, exe presence
+          v2rayn-cli daemon handoff     stop the daemon, start the GUI (idempotent)
 
         options:
           --json            print the raw response JSON (indented)
           --config <path>   path to guiConfigs/localapi.json
-          --timeout <sec>   response timeout (default 20, sub.update 150)
+          --timeout <sec>   response timeout (default 20, sub.update 150, auto.run 330)
+          --wake            no live host? start v2rayN.exe next to the CLI and wait for it
+          --wake-daemon     same, but start v2rayN.Daemon.exe
+          --wake-timeout <sec>  wake readiness limit (default 60)
           --help            show this help
 
         exit codes:
           0 success
-          1 error (auth, version, sub update, sysproxy timeout, internal)
+          1 error (auth, version, sub update, sysproxy timeout, internal,
+                   probe.test unreachable, auto.run no working node found,
+                   daemon.stop against a GUI host, daemon enable without admin,
+                   GUI exe missing during handoff)
           2 usage error / unknown command / malformed request
-          3 v2rayN GUI is not running
+          3 v2rayN GUI is not running (or wake failed / no matching exe)
           4 busy / timeout
           5 target not found or ambiguous
         """);

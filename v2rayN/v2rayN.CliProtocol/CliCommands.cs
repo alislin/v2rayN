@@ -23,6 +23,20 @@ public static class CliCommands
 
     // R4 system proxy
     public const string SysProxySet = "sysproxy.set";
+
+    // R5 probe (cli-fork-spec §4)
+    public const string ProbeList = "probe.list";
+    public const string ProbeAdd = "probe.add";
+    public const string ProbeRemove = "probe.remove";
+    public const string ProbeTest = "probe.test";
+
+    // R6 auto switch (cli-fork-spec §4)
+    public const string AutoShow = "auto.show";
+    public const string AutoSet = "auto.set";
+    public const string AutoRun = "auto.run";
+
+    // R7 daemon (cli-fork-spec §11): graceful stop of the hosting daemon.
+    public const string DaemonStop = "daemon.stop";
 }
 
 /// <summary>Error codes (spec §4).</summary>
@@ -41,6 +55,9 @@ public static class CliErrors
     public const int SubUpdateFailed = 3003;
     public const int SysProxyApplyTimeout = 3004;
     public const int InternalError = 5000;
+
+    // R5/R6 probe / auto switch (cli-fork-spec §4.4)
+    public const int AutoRunInProgress = 2003;
 }
 
 /// <summary>snake_case machine msg keys (spec §4).</summary>
@@ -59,6 +76,12 @@ public static class CliMsgs
     public const string SubUpdateFailed = "sub_update_failed";
     public const string SysProxyApplyTimeout = "sysproxy_apply_timeout";
     public const string InternalError = "internal_error";
+
+    // R7 daemon (cli-fork-spec §11): daemon.stop against a GUI host.
+    public const string NotSupported = "not_supported";
+
+    // R5/R6 probe / auto switch (cli-fork-spec §4.4)
+    public const string AutoRunInProgress = "auto_run_in_progress";
 }
 
 /// <summary>
