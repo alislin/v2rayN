@@ -1,7 +1,9 @@
+global using Microsoft.Win32;
 global using System.Buffers.Binary;
 global using System.Diagnostics;
 global using System.Net;
 global using System.Net.Sockets;
+global using System.Runtime.InteropServices;
 global using System.Security.Principal;
 global using System.Text;
 global using System.Text.Json;

@@ -119,6 +119,17 @@ public static class Program
             return await RunDaemonAsync(positional, json);
         }
 
+        // path add/show and auto schedule enable/disable/status are local commands too:
+        // no API round-trip, no running host required (cli-fork-spec §4.5).
+        if (positional[0] == "path")
+        {
+            return RunPath(positional);
+        }
+        if (positional[0] == "auto" && positional.Count > 1 && positional[1] == "schedule")
+        {
+            return RunAutoSchedule(positional, json);
+        }
+
         // Parse command → (cmd, params, timeoutSeconds default).
         var parsed = ParseCommand(positional);
         if (parsed is null)
@@ -565,6 +576,403 @@ public static class Program
 
         Console.Error.WriteLine($"wake timed out after {timeoutSeconds}s");
         return null;
+    }
+
+    // ---- path & auto schedule (cli-fork-spec §4.5): local commands, no API round-trip ----
+
+    private static int RunPath(List<string> tokens)
+    {
+        var sub = tokens.Count > 1 ? tokens[1] : null;
+        // Extra positional tokens are a usage error, matching enable's --interval handling.
+        var rest = tokens.Skip(2).ToList();
+        switch (sub)
+        {
+            case "add" when rest.Count == 0:
+                return PathAdd();
+            case "show" when rest.Count == 0:
+                return PathShow();
+            default:
+                if (sub is "add" or "show")
+                {
+                    Console.Error.WriteLine("error: unexpected token: " + rest[0]);
+                }
+                else
+                {
+                    Console.Error.WriteLine("error: path requires one of: add | show");
+                }
+                return ExitCodes.Usage;
+        }
+    }
+
+    /// <summary>
+    /// Append the CLI directory to the user PATH (HKCU\Environment\Path). Idempotent (case
+    /// insensitive, trailing separators normalized). The REG_EXPAND_SZ type is kept so %VAR%
+    /// segments survive — Environment.SetEnvironmentVariable(…, User) would downgrade to
+    /// REG_SZ and setx truncates at 1024 chars, both are deliberately avoided (spec §4.5).
+    /// </summary>
+    private static int PathAdd()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("error: path add is only supported on Windows");
+            return ExitCodes.Error;
+        }
+
+        var cliDir = CliDirectory();
+        try
+        {
+            using var environment = Registry.CurrentUser.OpenSubKey("Environment", writable: true);
+            if (environment is null)
+            {
+                Console.Error.WriteLine("error: cannot open HKCU\\Environment for writing");
+                return ExitCodes.Error;
+            }
+
+            // Raw (unexpanded) read: %VAR% segments must survive untouched.
+            var value = environment.GetValue(PathEntry.UserPathValueName, null,
+                RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (value is not null
+                && environment.GetValueKind(PathEntry.UserPathValueName)
+                    is not (RegistryValueKind.String or RegistryValueKind.ExpandString))
+            {
+                // A third party wrote something unexpected (REG_BINARY / REG_MULTI_SZ …):
+                // refuse instead of silently replacing the whole value with the append.
+                Console.Error.WriteLine($"error: user Path is {environment.GetValueKind(PathEntry.UserPathValueName)}, not a string value; refusing to modify it");
+                return ExitCodes.Error;
+            }
+            var raw = value as string;
+            if (PathEntry.IsContained(raw, cliDir))
+            {
+                Console.WriteLine("path: already present");
+                return ExitCodes.Ok;
+            }
+
+            var updated = PathEntry.AppendEntry(raw, cliDir);
+            environment.SetValue(PathEntry.UserPathValueName, updated, RegistryValueKind.ExpandString);
+            BroadcastEnvironmentChange();
+            Console.WriteLine($"path: added {cliDir}");
+            return ExitCodes.Ok;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("error: path add failed: " + ex.Message);
+            return ExitCodes.Error;
+        }
+    }
+
+    /// <summary>Print the current user PATH entry by entry (raw values) + CLI dir presence.</summary>
+    private static int PathShow()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("error: path show is only supported on Windows");
+            return ExitCodes.Error;
+        }
+
+        try
+        {
+            using var environment = Registry.CurrentUser.OpenSubKey("Environment");
+            if (environment is null)
+            {
+                Console.Error.WriteLine("error: cannot open HKCU\\Environment");
+                return ExitCodes.Error;
+            }
+
+            var raw = environment.GetValue(PathEntry.UserPathValueName, null,
+                RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            var entries = PathEntry.Split(raw);
+            var cliDir = CliDirectory();
+            Console.WriteLine($"user PATH ({entries.Count} entries):");
+            foreach (var entry in entries)
+            {
+                Console.WriteLine("  " + entry);
+            }
+            Console.WriteLine(PathEntry.IsContained(raw, cliDir)
+                ? $"cli dir: present ({cliDir})"
+                : $"cli dir: absent ({cliDir})");
+            return ExitCodes.Ok;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("error: path show failed: " + ex.Message);
+            return ExitCodes.Error;
+        }
+    }
+
+    /// <summary>
+    /// Tell running processes that the environment changed, so newly opened terminals pick
+    /// up the updated user PATH without a logoff/logon (spec §4.5). Best effort only — the
+    /// registry write has already succeeded when this runs.
+    /// </summary>
+    private static void BroadcastEnvironmentChange()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        try
+        {
+            const uint wmSettingChange = 0x001A;
+            const uint smtoAbortIfHung = 0x0002;
+            _ = SendMessageTimeout((IntPtr)0xffff /* HWND_BROADCAST */, wmSettingChange, IntPtr.Zero,
+                "Environment", smtoAbortIfHung, uTimeout: 2000, out _);
+        }
+        catch
+        {
+            // Hung windows or unsupported platforms are simply ignored.
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam,
+        uint flags, uint uTimeout, out IntPtr lpdwResult);
+
+    private static int RunAutoSchedule(List<string> tokens, bool json)
+    {
+        var verb = tokens.Count > 2 ? tokens[2] : null;
+        // Extra positional tokens are a usage error, matching enable's --interval handling.
+        switch (verb)
+        {
+            case "enable":
+                return ScheduleEnable(tokens.Skip(3).ToList());
+            case "disable" when tokens.Count == 3:
+                return ScheduleDisable();
+            case "status" when tokens.Count == 3:
+                return ScheduleStatus(json);
+            default:
+                Console.Error.WriteLine(verb is "disable" or "status"
+                    ? "error: unexpected token: " + tokens[3]
+                    : "error: auto schedule requires one of: enable | disable | status");
+                return ExitCodes.Usage;
+        }
+    }
+
+    /// <summary>
+    /// Register the auto-run scheduled task: `"<CLI exe>" auto run`, repeating every
+    /// --interval minutes (default 30, valid 5–1440 → usage error 2 otherwise). Uses
+    /// powershell Register-ScheduledTask (schtasks cannot express repetition + missed-trigger
+    /// catch-up). Enable = overwrite: an existing task is deleted first, and the output says so.
+    /// </summary>
+    private static int ScheduleEnable(List<string> rest)
+    {
+        var interval = ScheduleSpec.DefaultIntervalMinutes;
+        for (var i = 0; i < rest.Count; i++)
+        {
+            if (rest[i] == "--interval")
+            {
+                if (i + 1 >= rest.Count || !int.TryParse(rest[++i], out var parsed))
+                {
+                    Console.Error.WriteLine("error: --interval requires an integer (minutes)");
+                    return ExitCodes.Usage;
+                }
+                interval = parsed;
+            }
+            else
+            {
+                Console.Error.WriteLine("error: unexpected token: " + rest[i]);
+                return ExitCodes.Usage;
+            }
+        }
+        if (!ScheduleSpec.IsValidIntervalMinutes(interval))
+        {
+            Console.Error.WriteLine($"error: --interval must be between {ScheduleSpec.MinIntervalMinutes} and {ScheduleSpec.MaxIntervalMinutes} minutes");
+            return ExitCodes.Usage;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("error: auto schedule enable is only supported on Windows");
+            return ExitCodes.Error;
+        }
+
+        var cliDir = CliDirectory();
+        var cliExe = Environment.ProcessPath ?? Path.Combine(cliDir, "v2rayn-cli.exe");
+        var user = $"{Environment.UserDomainName}\\{Environment.UserName}";
+
+        // Anti-injection: every variable piece goes through PsQuote (single-quote doubling);
+        // the interval is a validated int; ArgumentList keeps OS-level quoting safe.
+        var script = $$"""
+            $ErrorActionPreference = 'Stop'
+            $name = {{PsQuote(ScheduleSpec.TaskName)}}
+            $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            if ($null -ne $existing) {
+                Unregister-ScheduledTask -TaskName $name -Confirm:$false
+                Write-Output 'SCHEDULE_REPLACED'
+            }
+            $action = New-ScheduledTaskAction -Execute {{PsQuote("\"" + cliExe + "\"")}} -Argument {{PsQuote(ScheduleSpec.ActionArguments)}}
+            $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes {{interval}}) -RepetitionDuration ([TimeSpan]::MaxValue)
+            $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+            $principal = New-ScheduledTaskPrincipal -UserId {{PsQuote(user)}} -LogonType Interactive
+            Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+            Write-Output 'SCHEDULE_REGISTERED'
+            """;
+
+        var result = RunProcessCapture("powershell.exe", "-NoProfile", "-Command", script);
+        if (result.ExitCode != 0 || !result.Output.Contains("SCHEDULE_REGISTERED"))
+        {
+            Console.Error.WriteLine("error: Register-ScheduledTask failed: " + FirstLine(result.Output));
+            return ExitCodes.Error;
+        }
+        if (result.Output.Contains("SCHEDULE_REPLACED"))
+        {
+            Console.WriteLine($"schedule: existing task replaced (task {ScheduleSpec.TaskName})");
+        }
+        Console.WriteLine($"schedule: enabled, every {interval} min (task {ScheduleSpec.TaskName})");
+        return ExitCodes.Ok;
+    }
+
+    /// <summary>
+    /// Remove the auto-run task; a missing task is not a failure (idempotent). Existence is
+    /// decided by Get-ScheduledTask's return value — never by parsing localized error text
+    /// (v3 review M3 lesson).
+    /// </summary>
+    private static int ScheduleDisable()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("error: auto schedule disable is only supported on Windows");
+            return ExitCodes.Error;
+        }
+
+        var script = $$"""
+            $ErrorActionPreference = 'Stop'
+            $name = {{PsQuote(ScheduleSpec.TaskName)}}
+            $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            if ($null -eq $existing) {
+                Write-Output 'SCHEDULE_ABSENT'
+            } else {
+                Unregister-ScheduledTask -TaskName $name -Confirm:$false
+                Write-Output 'SCHEDULE_DELETED'
+            }
+            """;
+
+        var result = RunProcessCapture("powershell.exe", "-NoProfile", "-Command", script);
+        if (result.Output.Contains("SCHEDULE_ABSENT"))
+        {
+            Console.WriteLine($"schedule: not registered (task {ScheduleSpec.TaskName})");
+            return ExitCodes.Ok;
+        }
+        if (result.ExitCode == 0 && result.Output.Contains("SCHEDULE_DELETED"))
+        {
+            Console.WriteLine($"schedule: disabled (task {ScheduleSpec.TaskName} removed)");
+            return ExitCodes.Ok;
+        }
+        Console.Error.WriteLine("error: Unregister-ScheduledTask failed: " + FirstLine(result.Output));
+        return ExitCodes.Error;
+    }
+
+    /// <summary>Local query: task presence + repetition interval + state. Human or --json.</summary>
+    private static int ScheduleStatus(bool json)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("error: auto schedule status is only supported on Windows");
+            return ExitCodes.Error;
+        }
+
+        var script = $$"""
+            $ErrorActionPreference = 'Stop'
+            $t = Get-ScheduledTask -TaskName {{PsQuote(ScheduleSpec.TaskName)}} -ErrorAction SilentlyContinue
+            if ($null -eq $t) {
+                Write-Output 'absent'
+                exit 0
+            }
+            Write-Output 'present'
+            Write-Output ('state=' + $t.State)
+            $trig = @($t.Triggers)[0]
+            if ($null -ne $trig) {
+                Write-Output ('interval=' + $trig.Repetition.Interval)
+            }
+            $act = @($t.Actions)[0]
+            if ($null -ne $act) {
+                Write-Output ('execute=' + $act.Execute)
+                Write-Output ('arguments=' + $act.Arguments)
+            }
+            """;
+
+        var result = RunProcessCapture("powershell.exe", "-NoProfile", "-Command", script);
+        if (result.ExitCode != 0)
+        {
+            Console.Error.WriteLine("error: Get-ScheduledTask failed: " + FirstLine(result.Output));
+            return ExitCodes.Error;
+        }
+
+        var registered = false;
+        string? state = null;
+        string? intervalRaw = null;
+        string? execute = null;
+        string? arguments = null;
+        foreach (var line in result.Output.Split('\n'))
+        {
+            var trimmed = line.TrimEnd('\r');
+            if (trimmed == "present")
+            {
+                registered = true;
+            }
+            else if (trimmed == "absent")
+            {
+                registered = false;
+            }
+            else if (trimmed.StartsWith("state=", StringComparison.Ordinal))
+            {
+                state = trimmed["state=".Length..];
+            }
+            else if (trimmed.StartsWith("interval=", StringComparison.Ordinal))
+            {
+                intervalRaw = trimmed["interval=".Length..];
+            }
+            else if (trimmed.StartsWith("execute=", StringComparison.Ordinal))
+            {
+                execute = trimmed["execute=".Length..];
+            }
+            else if (trimmed.StartsWith("arguments=", StringComparison.Ordinal))
+            {
+                arguments = trimmed["arguments=".Length..];
+            }
+        }
+
+        var intervalKnown = ScheduleSpec.TryParseIsoDurationMinutes(intervalRaw, out var intervalMinutes);
+        if (json)
+        {
+            var payload = new
+            {
+                task = ScheduleSpec.TaskName,
+                registered,
+                state,
+                interval_minutes = intervalKnown ? intervalMinutes : 0,
+                interval_raw = intervalRaw,
+                execute,
+                arguments
+            };
+            Console.WriteLine(JsonSerializer.Serialize(payload,
+                new JsonSerializerOptions(CliProtocolJson.Options) { WriteIndented = true }));
+            return ExitCodes.Ok;
+        }
+
+        Console.WriteLine($"task:       {ScheduleSpec.TaskName}");
+        Console.WriteLine($"registered: {(registered ? "yes" : "no")}");
+        if (!registered)
+        {
+            return ExitCodes.Ok;
+        }
+        Console.WriteLine($"state:      {state ?? "-"}");
+        Console.WriteLine(intervalKnown
+            ? $"interval:   every {intervalMinutes} min ({intervalRaw})"
+            : $"interval:   {(string.IsNullOrEmpty(intervalRaw) ? "-" : intervalRaw)}");
+        Console.WriteLine($"action:     {execute ?? "-"} {arguments ?? ""}".TrimEnd());
+        return ExitCodes.Ok;
+    }
+
+    /// <summary>Escape a value for embedding in a single-quoted PowerShell string literal.</summary>
+    private static string PsQuote(string value)
+    {
+        return "'" + value.Replace("'", "''") + "'";
+    }
+
+    /// <summary>Directory holding the running CLI exe (fallback: AppContext.BaseDirectory).</summary>
+    private static string CliDirectory()
+    {
+        return Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
     }
 
     // ---- process helpers ----
@@ -1402,10 +1810,22 @@ public static class Program
                               [--top <n>] [--prefer <keyword>] [--update-sub|--no-update-sub]
                               [--proxy|--no-proxy] [--dry-run]
           v2rayn-cli auto prefer add|remove <keyword>
+          v2rayn-cli path add           add the CLI directory to the user PATH (idempotent)
+          v2rayn-cli path show          print user PATH entries + CLI directory presence
+          v2rayn-cli auto schedule enable [--interval <minutes>]
+                                        register the periodic auto-run task (default 30,
+                                        valid 5-1440; enable overwrites an existing task)
+          v2rayn-cli auto schedule disable
+                                        remove the auto-run task (idempotent)
+          v2rayn-cli auto schedule status
+                                        auto-run task presence, interval, state (--json)
           v2rayn-cli daemon enable      register boot + handoff scheduled tasks (admin)
           v2rayn-cli daemon disable     remove the scheduled tasks (idempotent)
           v2rayn-cli daemon status      scheduled tasks, running host, exe presence
           v2rayn-cli daemon handoff     stop the daemon, start the GUI (idempotent)
+
+        path add/show and auto schedule enable/disable/status are local commands: they
+        work without the GUI or daemon running and never touch the Local API.
 
         options:
           --json            print the raw response JSON (indented)

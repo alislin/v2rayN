@@ -43,8 +43,12 @@ public static class CliAutoConfigStore
     private const string Tag = "CliAutoConfigStore";
     private static readonly Lock _lock = new();
 
-    /// <summary>Default probe URL: lightweight 204 endpoint, same intent as SpeedPingTestUrl defaults.</summary>
-    public const string DefaultProbeUrl = "https://www.gstatic.com/generate_204";
+    /// <summary>Default probe URL: lightweight 204 endpoint, same intent as SpeedPingTestUrl defaults (v4: Google).</summary>
+    public const string DefaultProbeUrl = "https://www.google.com/generate_204";
+
+    /// <summary>Pre-v4 default; only the built-in target still carrying it is migrated on load.</summary>
+    public const string LegacyProbeUrl = "https://www.gstatic.com/generate_204";
+
     public const string DefaultTargetRemarks = "默认探测";
 
     public static string FilePath => Utils.GetConfigPath(FileName);
@@ -72,6 +76,10 @@ public static class CliAutoConfigStore
             config ??= new CliAutoConfig();
             Normalize(config);
 
+            // v4 (cli-fork-spec §5): one-shot migration of the built-in default probe URL.
+            // Idempotent — an already-migrated file changes nothing here.
+            var migrated = MigrateLegacyDefault(config);
+
             // First access (or damaged file): persist defaults so probe.list always has a target.
             if (config.Targets.Count == 0)
             {
@@ -83,6 +91,10 @@ public static class CliAutoConfigStore
                     TimeoutMs = 5000
                 });
                 config.DefaultTargetId = config.Targets[0].Id;
+                SaveCore(config, path);
+            }
+            else if (migrated)
+            {
                 SaveCore(config, path);
             }
 
@@ -127,6 +139,27 @@ public static class CliAutoConfigStore
         {
             config.DefaultTargetId = config.Targets.FirstOrDefault()?.Id;
         }
+    }
+
+    /// <summary>
+    /// v4 (cli-fork-spec §5): move the built-in target from the legacy gstatic default to the
+    /// Google endpoint. Only an exact legacy URL on the built-in remarks is rewritten —
+    /// targets created by the user are never touched, even when they reuse the same URL.
+    /// Returns true when something changed (so Load can persist the migration right away).
+    /// </summary>
+    private static bool MigrateLegacyDefault(CliAutoConfig config)
+    {
+        var changed = false;
+        foreach (var target in config.Targets)
+        {
+            if (string.Equals(target.Url, LegacyProbeUrl, StringComparison.Ordinal)
+                && string.Equals(target.Remarks, DefaultTargetRemarks, StringComparison.Ordinal))
+            {
+                target.Url = DefaultProbeUrl;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     private static void SaveCore(CliAutoConfig config, string path)

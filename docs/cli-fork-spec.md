@@ -43,9 +43,9 @@
 
 | 类别 | 内容 |
 |---|---|
-| 协议契约 | `v2rayN/v2rayN.CliProtocol/`（帧/信封/命令/错误码/模型/发现文件模型/宿主存活判定） |
+| 协议契约 | `v2rayN/v2rayN.CliProtocol/`（帧/信封/命令/错误码/模型/发现文件模型/宿主存活判定；v4 起 +PathEntry/+ScheduleSpec 纯函数） |
 | API 服务 | `v2rayN/v2rayN.LocalApi/`（TcpListener/鉴权/分发/Gate/写命令/目标解析/daemon 停机处理） |
-| CLI 控制端 | `v2rayN/v2rayn-cli/`（API 命令 + daemon enable/disable/status/handoff + --wake） |
+| CLI 控制端 | `v2rayN/v2rayn-cli/`（API 命令 + daemon enable/disable/status/handoff + --wake + path add/show + auto schedule，§4.5/§11） |
 | 无人值守 daemon | `v2rayN/v2rayN.Daemon/`（无头宿主：引导/互斥/优雅停机/auto-run 自调，§11） |
 | 测试 | `v2rayN/v2rayN.LocalApi.Tests/` |
 | 文档 | `docs/localapi-spec.md`、`docs/cli-fork-spec.md` |
@@ -83,7 +83,7 @@ fork 所需的全部能力经由其 public API 复用（R2/R3/R4）。
 |---|---|---|
 | v2rayN.CliProtocol | 协议契约：命令/错误码/模型/帧读写/宿主存活纯判定 | 无（BCL only） |
 | v2rayN.LocalApi | 服务端命令处理、流程编排、fork 配置存储、daemon 停机处理 | ServiceLib（仅 public）、CliProtocol |
-| v2rayn-cli | 参数解析、人类可读输出、退出码、daemon 生命周期命令 | CliProtocol（禁止引用 ServiceLib） |
+| v2rayn-cli | 参数解析、人类可读输出、退出码、daemon 生命周期命令、本机编排命令（path/auto schedule） | CliProtocol（禁止引用 ServiceLib） |
 | v2rayN.Daemon | 无头宿主：ServiceLib 引导、单实例互斥、优雅停机、auto-run 自调 | ServiceLib（仅 public）、LocalApi、CliProtocol |
 | v2rayN.LocalApi.Tests | fork 单元测试 | LocalApi、CliProtocol |
 
@@ -141,15 +141,38 @@ fork 所需的全部能力经由其 public API 复用（R2/R3/R4）。
 业务语义：`probe.test` 不通 → 退出码 1；`auto.run` 成功切换或当前节点本来就通 → 0；全部候选终验失败 → 1；
 `daemon.stop` 打在 GUI 宿主上 → 1（打在 daemon 上 → 0）。
 
+### 4.5 CLI 本地命令（不经 LocalApi，v4）
+
+以下命令在 CLI 进程本地执行：不经过帧协议、不需要 GUI/daemon 运行、不进 ServiceLib
+（daemon 系列另见 §11）。退出码：成功 0；usage 错误 2；注册/删除/查询失败 1。
+
+| 命令 | 行为 | 硬性要求 |
+|---|---|---|
+| path add | 把 CLI 所在目录（`Environment.ProcessPath` 的目录）追加进用户级 PATH（HKCU\Environment\Path） | 幂等（大小写不敏感、尾斜杠归一后比较，已存在 → `path: already present` 退出 0）；**保持 REG_EXPAND_SZ**（读原始未展开值、以 ExpandString 写回，禁用 `Environment.SetEnvironmentVariable(…,User)`——降级 REG_SZ——与 `setx`——1024 截断）；写回后广播 `WM_SETTINGCHANGE`（user32 SendMessageTimeout P/Invoke），新开终端即生效；输出 `path: added <目录>` |
+| path show | 逐条列出当前用户 PATH（原始未展开值）+ CLI 目录收录状态 | 只读，无副作用 |
+| auto schedule enable `--interval <分钟>`（默认 30） | 注册计划任务 `v2rayN-AutoRun`，动作 `"<CLI exe>" auto run` | 间隔合法 5–1440，越界/非整数 → usage 退出 2；经 `powershell.exe -NoProfile` 调 Register-ScheduledTask（schtasks 表达不了重复间隔 + 错过补跑）：触发 `-Once -At (Get-Date) -RepetitionInterval <n>min -RepetitionDuration ([TimeSpan]::MaxValue)`；设置 `-StartWhenAvailable -AllowStartIfOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit 2h`；主体交互登录用户 `-LogonType Interactive`（auto run 依赖 Local API，未登录不跑，错过触发由 StartWhenAvailable 补跑）；已存在同名任务 → 先删后建（enable 即覆盖，输出说明）；路径与参数经单引号转义 + ArgumentList 防注入；输出 `schedule: enabled, every <n> min (task v2rayN-AutoRun)` |
+| auto schedule disable | 删除 `v2rayN-AutoRun`（`Unregister-ScheduledTask -Confirm:$false`） | 不存在 → 打印未注册退出 0；**存在性以 Get-ScheduledTask 的返回判断，禁止解析本地化错误文本**（v3 审查 M3 教训） |
+| auto schedule status | `v2rayN-AutoRun` 存在性 + 重复间隔 + 任务状态 | 本地查询；逐行可读输出 + `--json`（`{task, registered, state, interval_minutes, interval_raw, execute, arguments}`） |
+
+纯逻辑放 `v2rayN.CliProtocol`（可单测、BCL only）：
+`PathEntry`（PATH 条目拆分/归一化/包含判断/追加，%VAR% 原样保留）、
+`ScheduleSpec`（任务名/动作参数常量、间隔校验边界、ISO-8601 间隔解析）。
+Windows 副作用（注册表写入、WM_SETTINGCHANGE 广播、计划任务注册）只发生在 CLI 进程内，
+不进入协议、不进入 ServiceLib（R1/R5 不受影响）。
+
 ## 5. fork 配置存储（guiConfigs/cliauto.json）
 
 ```json
 {
-  "targets": [ { "id": "…", "remarks": "默认探测", "url": "https://www.gstatic.com/generate_204", "timeout_ms": 5000 } ],
+  "targets": [ { "id": "…", "remarks": "默认探测", "url": "https://www.google.com/generate_204", "timeout_ms": 5000 } ],
   "default_target_id": "…",
   "auto_switch": { "top_count": 3, "prefer_filters": [], "update_sub_first": true, "use_proxy_for_update": false }
 }
 ```
+
+默认探测地址 v4 起 Google generate_204（`CliAutoConfigStore.DefaultProbeUrl`）。
+加载时做定向迁移：仅当内置目标（`Remarks == 默认探测`）的 `Url` 精确等于旧默认值
+`https://www.gstatic.com/generate_204` 时改写为新默认值；用户自建目标一律不动；迁移幂等。
 
 ## 5.1 配置模型（LocalApi 内自有模型，不进 ServiceLib）
 
@@ -171,7 +194,8 @@ public sealed class CliAutoConfig   { List<CliAutoTarget> Targets; string Defaul
 
 - `v2rayN.LocalApi.Tests`（TUnit，风格同 ServiceLib.Tests）：AutoSwitchPlanner 排序/偏好/过滤、
   probe/auto 参数反序列化、目标解析（3001/3002）、CliAutoConfigStore 读写（临时目录）、
-  DaemonStopData/daemon.stop 信封反序列化、DaemonProbes 互斥与孤儿核心纯判定（v3）。
+  DaemonStopData/daemon.stop 信封反序列化、DaemonProbes 互斥与孤儿核心纯判定（v3）、
+  PathEntry 归一化/包含判断与 ScheduleSpec 间隔校验/ISO 解析（v4）。
 - 禁止依赖真实网络、真实订阅、GUI 进程、真实计划任务。
 
 ## 8. 迭代流程与验收清单
@@ -209,6 +233,17 @@ public sealed class CliAutoConfig   { List<CliAutoTarget> Targets; string Defaul
   M2 handoff GUI exe 校验前置；M3 disable 以 `/Query` 退出码判存在性；M4 `guiConfigs/daemon.lock`
   独占锁（TOCTOU 双重互斥）；M5 `auto prefer add|remove` 糖可达化并消除 CS0162；
   F2 localapi-spec §11/§12 顺序归位；CA1416×4 以 `OperatingSystem.IsWindows()` 守卫消除。
+- v4 批次（§4.5 配套实现）：probe 默认目标迁移 Google generate_204（仅内置目标定向迁移，幂等，
+  加载即落盘）；CLI +`path add`/`path show`（HKCU\Environment\Path，REG_EXPAND_SZ 保持 +
+  WM_SETTINGCHANGE 广播）、+`auto schedule enable|disable|status`（计划任务 `v2rayN-AutoRun`，
+  powershell Register-ScheduledTask，间隔 5–1440 默认 30）；CliProtocol +`PathEntry`/`ScheduleSpec`
+  纯函数；测试 +PathEntryTests/+ScheduleSpecTests；help 更新；本文件 §3.1/§4.5/§5/§10 更新。
+- v4 修复循环 R1（code-review 5 minor 全修）：A `ScheduleSpec` 秒累计器改 long + minutes 超 int
+  上限提前拒绝（checked 构建下病态 ISO 串不再抛 OverflowException）；B `path add` 先校验 Path 值
+  注册表类型，非 REG_SZ/REG_EXPAND_SZ 拒绝修改、绝不覆盖原值；C `path add/show` 与
+  `auto schedule disable/status` 对多余位置参数报 usage 退出 2（与 enable 对齐）；D `status` 无
+  重复间隔时打印 `interval: -` 不再输出空白列；E 补 3 个边界测试（空目录追加原样返回、超长数字段
+  与两段大秒/分分量拒绝而不抛、`P1DT` 尾随 T 行为锁定）。
 
 ## 11. daemon 无人值守闭环（v3）
 
