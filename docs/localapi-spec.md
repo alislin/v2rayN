@@ -67,6 +67,8 @@ CLI 解析顺序：`--config <路径>` 显式指定（终端：缺失即判「GU
 `guiConfigs/localapi.json` → 当前工作目录 `guiConfigs/localapi.json` →
 `%LOCALAPPDATA%\v2rayN\guiConfigs\localapi.json`（第 4 候选，覆盖安装版 GUI 默认配置目录）。
 读到文件后校验 `pid` 进程存活；文件缺失 / PID 已死 / 连接被拒 → 一律判「GUI 未运行」（CLI 退出码 3）。
+发现失败时，CLI 在 stderr 列出搜索过的候选路径（`searched:`，不存在者标注 `(missing)`）与下一步操作提示
+（`hints:`，如先启动宿主、`--wake`、`--config` 指向别处宿主）；退出码语义不变。
 
 ## 3. 命令集（9 个）
 

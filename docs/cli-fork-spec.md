@@ -141,6 +141,10 @@ fork 所需的全部能力经由其 public API 复用（R2/R3/R4）。
 业务语义：`probe.test` 不通 → 退出码 1；`auto.run` 成功切换或当前节点本来就通 → 0；全部候选终验失败 → 1；
 `daemon.stop` 打在 GUI 宿主上 → 1（打在 daemon 上 → 0）。
 
+CLI 对已知失败（宿主未运行、超时、已知业务错误码、本地命令失败等）在 stderr 追加两空格缩进的
+`searched:` / `hints:` 行（英文，给出下一步操作，发现路径列表来自 `LocalApiDiscovery.GetCandidatePaths()`）；
+退出码语义不变。
+
 ### 4.5 CLI 本地命令（不经 LocalApi，v4）
 
 以下命令在 CLI 进程本地执行：不经过帧协议、不需要 GUI/daemon 运行、不进 ServiceLib

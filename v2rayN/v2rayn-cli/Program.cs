@@ -135,18 +135,26 @@ public static class Program
         if (parsed is null)
         {
             Console.Error.WriteLine("error: unknown or incomplete command: " + string.Join(' ', positional));
-            Console.Error.WriteLine("see: v2rayn-cli --help");
+            PrintUsageExamples(positional[0]);
             return ExitCodes.Usage;
         }
         var (cmd, parameters, defaultTimeout) = parsed.Value;
         var effectiveTimeout = timeoutSeconds ?? defaultTimeout;
 
         // Discovery (spec §2): explicit → exe dir → cwd → %LOCALAPPDATA%; dead pid counts as not running.
+        // Hints (stderr) are only appended when no --wake flag is about to fix the situation.
         var discoveryFile = LocalApiDiscovery.FindDiscoveryFile(configPath);
         var info = discoveryFile is null ? null : LocalApiDiscovery.TryLoad(discoveryFile);
         if (info is not null && !LocalApiDiscovery.IsPidAlive(info.Pid))
         {
             Console.Error.WriteLine($"v2rayN GUI is not running (pid {info.Pid} is dead)");
+            if (wakeTarget is null)
+            {
+                PrintHints(
+                    "the discovery file is stale: the host exited without cleaning it up",
+                    "re-run with --wake to start a new host",
+                    "or delete the stale file (" + discoveryFile + ") and start v2rayN manually");
+            }
             info = null;
         }
         else if (info is null)
@@ -154,6 +162,19 @@ public static class Program
             Console.Error.WriteLine(discoveryFile is null
                 ? "v2rayN GUI is not running (discovery file not found)"
                 : "v2rayN GUI is not running (discovery file unreadable: " + discoveryFile + ")");
+            if (wakeTarget is null)
+            {
+                if (discoveryFile is null)
+                {
+                    PrintNotFoundHints(configPath is not null);
+                }
+                else
+                {
+                    PrintHints(
+                        "the discovery file may be corrupt or half-written; delete it and restart the host",
+                        "re-run with --wake to start a fresh host");
+                }
+            }
         }
 
         // --wake / --wake-daemon (cli-fork-spec §11): no live host → launch one and wait
@@ -180,17 +201,26 @@ public static class Program
         catch (ResponseTimeoutException)
         {
             Console.Error.WriteLine("timed out waiting for response (use --timeout to raise it)");
+            PrintHints(
+                "the default cap is already generous (sub.update 150s, auto.run 330s, others 20s)",
+                "still timing out usually means the host is stuck - check the GUI window");
             return ExitCodes.Timeout;
         }
         catch (Exception ex) when (ex is SocketException or IOException or OperationCanceledException)
         {
             Console.Error.WriteLine("v2rayN GUI is not running (connection failed: " + ex.Message + ")");
+            PrintHints(
+                "the host may be starting up or shutting down; wait a few seconds and retry",
+                "if it keeps failing, restart the host");
             return ExitCodes.GuiNotRunning;
         }
 
         if (response is null)
         {
             Console.Error.WriteLine("v2rayN GUI is not running (connection closed without response)");
+            PrintHints(
+                "the host exited while handling the request; check whether the GUI/daemon is still alive",
+                "retry, and restart the host if this keeps happening");
             return ExitCodes.GuiNotRunning;
         }
 
@@ -211,6 +241,9 @@ public static class Program
             if (cmd == CliCommands.ProbeTest && response.Data is { } pd
                 && pd.TryGetProperty("ok", out var pok) && pok.ValueKind == JsonValueKind.False)
             {
+                PrintHints(
+                    "no target is reachable: check whether subscriptions need an update (sub update) or probe another target with --url",
+                    "if basic connectivity itself is down, no node can pass - verify plain internet access first");
                 return ExitCodes.Error;
             }
             if (cmd == CliCommands.AutoRun && response.Data is { } ad
@@ -218,6 +251,9 @@ public static class Program
                 && ad.TryGetProperty("current_probe", out var cp)
                 && cp.TryGetProperty("ok", out var cpok) && cpok.ValueKind == JsonValueKind.False)
             {
+                PrintHints(
+                    "no candidate is reachable: check whether subscriptions need an update (sub update) or pick another target with --url",
+                    "if basic connectivity itself is down, no node can pass - verify plain internet access first");
                 return ExitCodes.Error;
             }
         }
@@ -301,6 +337,9 @@ public static class Program
         if (!IsAdministrator())
         {
             Console.Error.WriteLine("error: daemon enable requires an elevated (administrator) prompt");
+            PrintHints(
+                "open the terminal as administrator and retry",
+                "daemon enable registers boot/logon scheduled tasks and cannot proceed without elevation");
             return ExitCodes.Error;
         }
 
@@ -309,6 +348,9 @@ public static class Program
         if (!File.Exists(daemonExe))
         {
             Console.Error.WriteLine("error: v2rayN.Daemon.exe not found next to v2rayn-cli.exe (" + daemonExe + ")");
+            PrintHints(
+                "the release package keeps all exes in one folder; redeploy it or copy v2rayn-cli.exe next to the host exe",
+                "check exe presence with: v2rayn-cli daemon status");
             return ExitCodes.Error;
         }
 
@@ -434,6 +476,9 @@ public static class Program
         if (!File.Exists(guiExe))
         {
             Console.Error.WriteLine("error: v2rayN.exe not found next to v2rayn-cli.exe (" + guiExe + ")");
+            PrintHints(
+                "the release package keeps all exes in one folder; redeploy it or copy v2rayn-cli.exe next to the host exe",
+                "check exe presence with: v2rayn-cli daemon status");
             return ExitCodes.Error;
         }
 
@@ -512,6 +557,9 @@ public static class Program
         catch (Exception ex)
         {
             Console.Error.WriteLine("error: failed to launch the GUI: " + ex.Message);
+            PrintHints(
+                "check that the exe is not locked or quarantined by antivirus",
+                "try starting v2rayN.exe directly (double-click)");
             return ExitCodes.Error;
         }
     }
@@ -528,6 +576,9 @@ public static class Program
         if (!File.Exists(exe))
         {
             Console.Error.WriteLine($"error: cannot wake: {Path.GetFileName(exe)} not found next to v2rayn-cli.exe ({exe})");
+            PrintHints(
+                "place v2rayn-cli.exe in the v2rayN install folder (same directory as v2rayN.exe) to enable --wake",
+                "or start the host manually and retry without --wake");
             return null;
         }
 
@@ -575,6 +626,9 @@ public static class Program
         }
 
         Console.Error.WriteLine($"wake timed out after {timeoutSeconds}s");
+        PrintHints(
+            "re-run with --wake-timeout 120 to raise the readiness limit",
+            "check the GUI window and the guiLogs folder for startup errors");
         return null;
     }
 
@@ -625,6 +679,9 @@ public static class Program
             if (environment is null)
             {
                 Console.Error.WriteLine("error: cannot open HKCU\\Environment for writing");
+                PrintHints(
+                    "registry access was blocked (policy or security software?)",
+                    "try an administrator terminal and retry");
                 return ExitCodes.Error;
             }
 
@@ -638,6 +695,9 @@ public static class Program
                 // A third party wrote something unexpected (REG_BINARY / REG_MULTI_SZ …):
                 // refuse instead of silently replacing the whole value with the append.
                 Console.Error.WriteLine($"error: user Path is {environment.GetValueKind(PathEntry.UserPathValueName)}, not a string value; refusing to modify it");
+                PrintHints(
+                    "this is a deliberate guard: v2rayn-cli never replaces a Path value it does not understand",
+                    "fix the value manually in System Properties > Environment Variables, then run path add again");
                 return ExitCodes.Error;
             }
             var raw = value as string;
@@ -811,6 +871,9 @@ public static class Program
         if (result.ExitCode != 0 || !result.Output.Contains("SCHEDULE_REGISTERED"))
         {
             Console.Error.WriteLine("error: Register-ScheduledTask failed: " + FirstLine(result.Output));
+            PrintHints(
+                "retry from an administrator terminal",
+                "check the task state with: v2rayn-cli auto schedule status");
             return ExitCodes.Error;
         }
         if (result.Output.Contains("SCHEDULE_REPLACED"))
@@ -858,6 +921,9 @@ public static class Program
             return ExitCodes.Ok;
         }
         Console.Error.WriteLine("error: Unregister-ScheduledTask failed: " + FirstLine(result.Output));
+        PrintHints(
+            "retry from an administrator terminal",
+            "check the task state with: v2rayn-cli auto schedule status");
         return ExitCodes.Error;
     }
 
@@ -1391,6 +1457,135 @@ public static class Program
         };
     }
 
+    /// <summary>
+    /// Append an actionable `  hints:` block on stderr: English, lowercase imperative,
+    /// one line per hint — mirrors the existing `hint: ...` style without touching stdout.
+    /// </summary>
+    private static void PrintHints(params string[] hints)
+    {
+        Console.Error.WriteLine("  hints:");
+        foreach (var hint in hints)
+        {
+            Console.Error.WriteLine("    " + hint);
+        }
+    }
+
+    /// <summary>
+    /// Hints for "discovery file not found" (host not running, no --wake flag given).
+    /// With an explicit --config only two checks are offered; otherwise every searched
+    /// candidate path (LocalApiDiscovery.GetCandidatePaths()) is listed with its wake /
+    /// --config next steps.
+    /// </summary>
+    private static void PrintNotFoundHints(bool explicitConfig)
+    {
+        if (explicitConfig)
+        {
+            PrintHints(
+                "confirm the path points to the running host's guiConfigs\\localapi.json",
+                "start v2rayN first, then retry");
+            return;
+        }
+
+        Console.Error.WriteLine("  searched:");
+        foreach (var candidate in LocalApiDiscovery.GetCandidatePaths())
+        {
+            Console.Error.WriteLine("    " + candidate + (File.Exists(candidate) ? "" : " (missing)"));
+        }
+        var dir = CliDirectory();
+        var guiExePresent = File.Exists(Path.Combine(dir, "v2rayN.exe"));
+        var daemonExePresent = File.Exists(Path.Combine(dir, "v2rayN.Daemon.exe"));
+        var hints = new List<string> { "start v2rayN, then retry" };
+        if (guiExePresent)
+        {
+            hints.Add("re-run with --wake to launch v2rayN.exe next to the CLI and wait for it");
+        }
+        if (daemonExePresent)
+        {
+            hints.Add("re-run with --wake-daemon to launch v2rayN.Daemon.exe next to the CLI and wait for it");
+        }
+        if (!guiExePresent && !daemonExePresent)
+        {
+            hints.Add("to enable --wake, place v2rayn-cli.exe next to v2rayN.exe (same install folder)");
+        }
+        hints.Add("if the host lives elsewhere: --config <path to its guiConfigs\\localapi.json>");
+        hints.Add("inspect host state with: v2rayn-cli daemon status");
+        PrintHints(hints.ToArray());
+    }
+
+    /// <summary>
+    /// Hints for known business error codes, printed after the plain error line (and after
+    /// per-item results, so "results above" wording stays true). No match → no output.
+    /// Exit codes are unaffected.
+    /// </summary>
+    private static void PrintResponseHints(int code, string cmd)
+    {
+        switch (code)
+        {
+            case CliErrors.Unauthorized:
+                PrintHints(
+                    "the host restarted and its token changed; retry once",
+                    "if it keeps failing, delete guiConfigs\\localapi.json and restart the host");
+                break;
+            case CliErrors.VersionUnsupported:
+                PrintHints(
+                    "the CLI and the host come from different release packages; update both from the same package");
+                break;
+            case CliErrors.Busy or CliErrors.AutoRunInProgress:
+                PrintHints(
+                    "an auto.run is already in progress (maybe triggered by the scheduled task); retry later",
+                    "check the schedule with: v2rayn-cli auto schedule status");
+                break;
+            case CliErrors.GuiNotReady:
+                PrintHints(
+                    "the GUI is still starting up; wait a few seconds and retry");
+                break;
+            case CliErrors.UpdateInProgress:
+                PrintHints(
+                    "a subscription update is running; wait for it to finish",
+                    "inspect subscriptions with: v2rayn-cli sub list");
+                break;
+            case CliErrors.TargetNotFound:
+                PrintHints(
+                    "list targets first: node list / route list / probe list",
+                    "remarks matching is case-sensitive");
+                break;
+            case CliErrors.TargetAmbiguous:
+                PrintHints(
+                    "use the indexId shown by node list, or a longer unique substring");
+                break;
+            case CliErrors.SubUpdateFailed when cmd is CliCommands.SubUpdate or CliCommands.AutoRun:
+                PrintHints(
+                    "check the failing subscription URLs in the per-subscription results above",
+                    "retry with --proxy / --no-proxy to switch the update path");
+                break;
+            case CliErrors.SysProxyApplyTimeout:
+                PrintHints(
+                    "verify the system proxy state manually; retry if it did not apply");
+                break;
+            case CliErrors.InternalError:
+                PrintHints(
+                    "check the host logs (guiLogs folder), then retry");
+                break;
+        }
+    }
+
+    /// <summary>One examples line for the failed command's first word; otherwise point at --help.</summary>
+    private static void PrintUsageExamples(string verb)
+    {
+        var examples = verb switch
+        {
+            "sub" => "sub list | sub update [--id <subId>]",
+            "node" => "node list | node select <target>",
+            "route" => "route list | route set <target>",
+            "sysproxy" => "sysproxy set clear|auto|unchanged|pac",
+            "probe" => "probe list | probe test | probe add <url>",
+            "auto" => "auto run | auto show | auto schedule status",
+            "daemon" => "daemon status | daemon handoff",
+            _ => null
+        };
+        Console.Error.WriteLine(examples is null ? "see: v2rayn-cli --help" : "examples: " + examples);
+    }
+
     private static void PrintJson(CliResponse response)
     {
         var payload = new
@@ -1415,6 +1610,7 @@ public static class Program
             {
                 PrintSubUpdateResults(data);
             }
+            PrintResponseHints(response.Code, cmd);
             return;
         }
 

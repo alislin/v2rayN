@@ -18,8 +18,26 @@ public static class LocalApiDiscovery
     public const string FileName = "localapi.json";
 
     /// <summary>
-    /// Resolution order (spec §2): explicit --config path → CLI exe dir guiConfigs →
-    /// current working dir guiConfigs → %LOCALAPPDATA%\v2rayN\guiConfigs.
+    /// Candidate discovery-file locations in resolution order (spec §2): CLI exe dir
+    /// guiConfigs → current working dir guiConfigs → %LOCALAPPDATA%\v2rayN\guiConfigs.
+    /// Empty entries (no %LOCALAPPDATA%) are filtered out. Single source of truth for
+    /// FindDiscoveryFile(null) and for the CLI's "searched:" diagnostics.
+    /// </summary>
+    public static IReadOnlyList<string> GetCandidatePaths()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "guiConfigs", FileName),
+            Path.Combine(Directory.GetCurrentDirectory(), "guiConfigs", FileName),
+            string.IsNullOrEmpty(localAppData) ? string.Empty : Path.Combine(localAppData, "v2rayN", "guiConfigs", FileName)
+        }
+        .Where(path => path.Length > 0)
+        .ToList();
+    }
+
+    /// <summary>
+    /// Resolution order (spec §2): explicit --config path → GetCandidatePaths().
     /// An explicit path is terminal: missing file means "GUI not running".
     /// Returns the first existing file path, or null.
     /// </summary>
@@ -30,15 +48,7 @@ public static class LocalApiDiscovery
             return File.Exists(explicitPath) ? explicitPath : null;
         }
 
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var candidates = new[]
-        {
-            Path.Combine(AppContext.BaseDirectory, "guiConfigs", FileName),
-            Path.Combine(Directory.GetCurrentDirectory(), "guiConfigs", FileName),
-            string.IsNullOrEmpty(localAppData) ? string.Empty : Path.Combine(localAppData, "v2rayN", "guiConfigs", FileName)
-        };
-
-        return candidates.FirstOrDefault(File.Exists);
+        return GetCandidatePaths().FirstOrDefault(File.Exists);
     }
 
     public static LocalApiDiscoveryInfo? TryLoad(string path)
