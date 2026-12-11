@@ -69,6 +69,8 @@ CLI 解析顺序：`--config <路径>` 显式指定（终端：缺失即判「GU
 读到文件后校验 `pid` 进程存活；文件缺失 / PID 已死 / 连接被拒 → 一律判「GUI 未运行」（CLI 退出码 3）。
 发现失败时，CLI 在 stderr 列出搜索过的候选路径（`searched:`，不存在者标注 `(missing)`）与下一步操作提示
 （`hints:`，如先启动宿主、`--wake`、`--config` 指向别处宿主）；退出码语义不变。
+裁剪条件：显式 `--config` 时不输出 `searched:` 列表（仅给两条核对 hints）；已传 `--wake`/`--wake-daemon` 时
+发现类 hints 整体省略（即将进入 wake 流程，避免自相矛盾）。
 
 ## 3. 命令集（9 个）
 

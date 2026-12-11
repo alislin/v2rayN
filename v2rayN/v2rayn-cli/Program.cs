@@ -202,7 +202,7 @@ public static class Program
         {
             Console.Error.WriteLine("timed out waiting for response (use --timeout to raise it)");
             PrintHints(
-                "the default cap is already generous (sub.update 150s, auto.run 330s, others 20s)",
+                "the default cap is already generous (sub.update 150s, auto.run 330s, others 20-30s)",
                 "still timing out usually means the host is stuck - check the GUI window");
             return ExitCodes.Timeout;
         }
@@ -575,10 +575,11 @@ public static class Program
         var exe = Path.Combine(dir, target == "daemon" ? "v2rayN.Daemon.exe" : "v2rayN.exe");
         if (!File.Exists(exe))
         {
+            var flag = target == "daemon" ? "--wake-daemon" : "--wake";
             Console.Error.WriteLine($"error: cannot wake: {Path.GetFileName(exe)} not found next to v2rayn-cli.exe ({exe})");
             PrintHints(
-                "place v2rayn-cli.exe in the v2rayN install folder (same directory as v2rayN.exe) to enable --wake",
-                "or start the host manually and retry without --wake");
+                $"place v2rayn-cli.exe in the v2rayN install folder (same directory as {Path.GetFileName(exe)}) to enable {flag}",
+                $"or start the host manually and retry without {flag}");
             return null;
         }
 
@@ -1495,15 +1496,11 @@ public static class Program
         var guiExePresent = File.Exists(Path.Combine(dir, "v2rayN.exe"));
         var daemonExePresent = File.Exists(Path.Combine(dir, "v2rayN.Daemon.exe"));
         var hints = new List<string> { "start v2rayN, then retry" };
-        if (guiExePresent)
+        if (guiExePresent || daemonExePresent)
         {
-            hints.Add("re-run with --wake to launch v2rayN.exe next to the CLI and wait for it");
+            hints.Add("or re-run with --wake (or --wake-daemon for the background daemon) to launch a host and wait");
         }
-        if (daemonExePresent)
-        {
-            hints.Add("re-run with --wake-daemon to launch v2rayN.Daemon.exe next to the CLI and wait for it");
-        }
-        if (!guiExePresent && !daemonExePresent)
+        else
         {
             hints.Add("to enable --wake, place v2rayn-cli.exe next to v2rayN.exe (same install folder)");
         }
@@ -1530,7 +1527,12 @@ public static class Program
                 PrintHints(
                     "the CLI and the host come from different release packages; update both from the same package");
                 break;
-            case CliErrors.Busy or CliErrors.AutoRunInProgress:
+            case CliErrors.Busy:
+                PrintHints(
+                    "another switch is in progress (often a scheduled auto.run); retry later",
+                    "check with: v2rayn-cli auto schedule status");
+                break;
+            case CliErrors.AutoRunInProgress:
                 PrintHints(
                     "an auto.run is already in progress (maybe triggered by the scheduled task); retry later",
                     "check the schedule with: v2rayn-cli auto schedule status");
@@ -1555,7 +1557,7 @@ public static class Program
                 break;
             case CliErrors.SubUpdateFailed when cmd is CliCommands.SubUpdate or CliCommands.AutoRun:
                 PrintHints(
-                    "check the failing subscription URLs in the per-subscription results above",
+                    "check the subscription URLs and basic connectivity",
                     "retry with --proxy / --no-proxy to switch the update path");
                 break;
             case CliErrors.SysProxyApplyTimeout:
